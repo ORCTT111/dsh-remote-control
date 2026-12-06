@@ -40,6 +40,30 @@ function arg(name, def) {
 const PORT     = parseInt(arg('port', '3081'), 10);
 const UP_PORT  = parseInt(arg('upstream', '3080'), 10);
 const UP_HOST  = arg('upstream-host', '127.0.0.1');
+
+// ── 无私有域名模式 ────────────────────────────────────────────────────
+// 没有自己域名时，上游（ngrok 随机域名、Cloudflare Quick Tunnel、localhost.run）
+// 给的地址要么每次变、要么会把 Host 改写 —— 这些都没法提前写进 DSH 的 trustedHosts。
+//
+// 解法：让 gate 自己成为信任边界。转发时把 Host 统一改成 DSH 自己的 bind 地址，
+// 并剥掉浏览器带来的 Origin 与 sec-fetch-*。DSH 的三道门因此全过：
+//   门 1  Host 是 loopback/bind 地址           → 过
+//   门 2  sec-fetch-site 不存在（不是 cross-site）→ 过
+//   门 3  没有 Origin（源码里直接 return true）  → 过
+//
+// 于是同一个 gate，配 --forward-host 就能接任意临时域名，且**不用改 DSH 配置**。
+const FORWARD_HOST = arg('forward-host', '');
+
+function applyUpstreamRewrite(headers) {
+  if (!FORWARD_HOST) return headers;
+  headers.host = FORWARD_HOST;
+  delete headers.origin;
+  delete headers['sec-fetch-site'];
+  delete headers['sec-fetch-mode'];
+  delete headers['sec-fetch-dest'];
+  delete headers['sec-fetch-user'];
+  return headers;
+}
 const SESS_TTL = parseInt(arg('ttl', '604800'), 10) * 1000;
 const DEVICE_TTL = 180 * 24 * 3600;   // 设备 Cookie 180 天（ArkWeb 对超长 Max-Age 可能不保存）
 
@@ -140,6 +164,9 @@ function readDshSecret() {
 // 我们的 dsh web 是 http://127.0.0.1:3080，所以 secure=false，
 // authority 取 url.host（纯 host，不带协议、不带端口）。
 function dshAuthority(req) {
+  // 无域名模式：DSH 实际看到的是 FORWARD_HOST，代签的 authority 必须与它一致。
+  // 不一致不会报错，只会被静默判为未认证（"dsh web authentication required"）。
+  if (FORWARD_HOST) return FORWARD_HOST.replace(/:443$/, '');
   const host = String(req.headers['host'] || '').trim();
   if (!host) return null;
   // 去掉默认端口，保留 host
@@ -532,6 +559,7 @@ function proxyHttp(req, res, extra, extraResHeaders) {
     if (kept) headers.cookie = kept; else delete headers.cookie;
   }
   headers['x-forwarded-proto'] = 'https';
+  applyUpstreamRewrite(headers);
   const up = http.request({
     host: UP_HOST, port: UP_PORT, method: req.method, path: req.url, headers,
   }, (upRes) => {
@@ -891,6 +919,7 @@ server.on('upgrade', (req, clientSocket, head) => {
     if (kept) headers.cookie = kept; else delete headers.cookie;
   }
   headers['x-forwarded-proto'] = 'https';
+  applyUpstreamRewrite(headers);
   const upSocket = net.connect(UP_PORT, UP_HOST, () => {
     let raw = `${req.method} ${req.url} HTTP/1.1\r\n`;
     for (const [k, v] of Object.entries(headers)) {
@@ -950,6 +979,9 @@ if (process.argv.includes('--set-temp-passwords')) {
     console.log('DSH Gate v4 —— 设备 Cookie 白名单');
     console.log('  监听    : 127.0.0.1:' + PORT);
     console.log('  上游    : http://' + UP_HOST + ':' + UP_PORT);
+    console.log('  模式    : ' + (FORWARD_HOST
+      ? '无域名（转发时统一 Host=' + FORWARD_HOST + '，不需要 DSH trustedHosts）'
+      : '私有域名（保留原始 Host，需要在 DSH trustedHosts 里放行该域名）'));
     console.log('  会话 TTL: ' + (SESS_TTL/1000) + ' 秒');
     console.log('  设备 cookie: ' + (DEVICE_TTL/86400) + ' 天');
     console.log('  密码    : ' + (cred ? '已设置' : '⚠ 未设置，运行 node gate.js --set-password'));

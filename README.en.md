@@ -1,4 +1,4 @@
-# Remote control of DeepSeek Harness over a private domain via Cloudflare
+# Remote control of DeepSeek Harness from a mobile device
 
 > Operate a home machine's [DeepSeek Harness](https://github.com/deepseek-ai) from a phone browser — full Web UI, no public IP, no inbound port, no third-party tunnel service that decides when you get in.
 

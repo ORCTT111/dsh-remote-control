@@ -1,4 +1,4 @@
-# 基于私有域名与 Cloudflare 实现的 DeepSeek Harness 远程控制
+# 基于移动设备的 DSH 远端控制实现
 
 > 出门在外，用手机浏览器操作家里电脑上的 [DeepSeek Harness](https://github.com/deepseek-ai)——完整 Web UI，不是阉割版，不占公网 IP，不开任何入站端口。
 
@@ -38,9 +38,30 @@ gate.js :3081  ← 唯一的门：设备白名单 + 限时临时通行 + 代签 
 - **双层限速**：按来源 IP 一层，全局一层（只按 IP 会被 IPv6 `/64` 换地址绕过——实测过）
 - **准入状态全在服务端**：三个内存 Map（键是 24 字节随机）+ 白名单文件。客户端伪造成什么样的 cookie 都没用
 
+## 两种部署模式
+
+| | **有自己域名** | **没有域名** |
+|---|---|---|
+| 上游 | Cloudflare Named Tunnel | ngrok / Cloudflare Quick Tunnel |
+| 入口地址 | 固定 `dsh.你的域名.com` | 每次重启都变 |
+| DSH 侧配置 | 要把域名写进 `trustedHosts` | **一行都不用改** |
+| 长期稳定 | 好，可以天天用 | 地址变了得重新发给自己 |
+| 成本 | 一个域名 | 免费（Quick Tunnel 连登录都不用） |
+
+**没域名为什么也能用**：临时隧道给的域名每次都变，没法提前写进 DSH 的 `trustedHosts`，而 DSH 的 `/api` 有一道「Host 必须可信」的门。解法是**让 gate 自己当信任边界**——转发时把 Host 统一改成 `localhost:<dsh端口>`，并剥掉浏览器带来的 `Origin` 和 `sec-fetch-*`。DSH 的三道门因此全过（Host 是 loopback、非 cross-site、无 Origin），于是**同一个 gate 不改一行 DSH 配置就能接任意临时域名**。
+
+实测对照（同一个 gate，用随机假域名 + 跨站 Origin 打 `/api`）：
+
+```
+不配 --forward-host  →  403   ← DSH 三道门拒了
+配 --forward-host    →  404   ← 门已放行，404 是 DSH 自己的业务响应
+```
+
+向导里选 `[2] 没有域名` 就会自动切到这个模式，`gate.js` 会用 `--forward-host localhost:<端口>` 启动。
+
 ## 快速开始
 
-前置：Windows、Node.js 18+、一个托管在 Cloudflare 的域名、能跑 `dsh web`。
+前置：Windows、Node.js 18+、能跑 `dsh web`。域名可选——没有就走临时隧道。
 
 ```powershell
 git clone https://github.com/<you>/dsh-remote-gate.git

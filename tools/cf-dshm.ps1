@@ -35,20 +35,24 @@ $root   = Split-Path $PSScriptRoot -Parent
 
 # ── 配置 ──────────────────────────────────────────────────────
 # 优先命令行参数；没给就读根目录的 config.json（由 install.ps1 生成）。
+#   mode = "domain"  有自己域名：cloudflared 保留 Host，gate 原样转发
+#   mode = "tunnel"  没有域名：ngrok / Quick Tunnel 之类，gate 把 Host 统一改成
+#                    localhost:<dsh端口>，并剥掉 Origin 与 sec-fetch-*
 $cfgFile = Join-Path $root 'config.json'
 $cfg = $null
 if (Test-Path $cfgFile) {
     try { $cfg = Get-Content $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
 }
+$Mode = 'domain'
+if ($cfg -and $cfg.mode) { $Mode = [string]$cfg.mode }
 if (-not $Domain -and $cfg -and $cfg.domain) { $Domain = $cfg.domain }
 if ($cfg -and $cfg.dshPort) { $Port = [int]$cfg.dshPort }
-if (-not $Domain) {
+
+if ($Mode -ne 'tunnel' -and -not $Domain) {
     Write-Host ''
     Write-Host '  [!] 还没有配置域名。' -ForegroundColor Red
-    Write-Host '      要么运行 tools\install.ps1 走一遍向导，' -ForegroundColor Yellow
-    Write-Host '      要么在 ' -ForegroundColor Yellow -NoNewline
-    Write-Host $cfgFile -ForegroundColor White -NoNewline
-    Write-Host ' 里写 {"domain":"dsh.example.com"}' -ForegroundColor Yellow
+    Write-Host '      有自己域名 → 跑 tools\install.ps1 走一遍向导' -ForegroundColor Yellow
+    Write-Host '      没有域名   → 向导里选「用现成的临时隧道」，会自动切到 tunnel 模式' -ForegroundColor Yellow
     Write-Host ''
     exit 3
 }
@@ -223,8 +227,14 @@ if ($needStartGate) {
     # 共享本窗口的控制台：关窗口时 Windows 会终止该控制台下的所有进程，
     # 不依赖 Job Object 收编是否成功。
     # 注意：-NoNewWindow 与 -Redirect* 可以共存，不要套 cmd（引号会炸）。
+    $gateArgs = @("`"$gateJs`"", '--port', "$gatePort", '--upstream', "$Port")
+    if ($Mode -eq 'tunnel') {
+        # 无域名模式：让 gate 把 Host 统一成 loopback，DSH 三道门因此全过，
+        # 也就不需要在 trustedHosts 里放行那个每次都变的临时域名。
+        $gateArgs += @('--forward-host', "localhost:$Port")
+    }
     $gp = Start-Process -FilePath 'node.exe' `
-        -ArgumentList "`"$gateJs`"", '--port', "$gatePort", '--upstream', "$Port" `
+        -ArgumentList $gateArgs `
         -RedirectStandardOutput $gateLog -RedirectStandardError (Join-Path $root 'gate\gate.err') `
         -NoNewWindow -PassThru
     Add-ToJob $job $gp.Id "gate" | Out-Null
@@ -235,6 +245,16 @@ if ($needStartGate) {
 }
 
 # ── 3 隧道（装进作业） ─────────────────────────────────────────
+if ($Mode -eq 'tunnel') {
+    # 无域名模式：隧道由你自己起（ngrok / cloudflared quick tunnel），
+    # 启动器不管它，也不去抢它的进程。
+    Title '3/4 隧道（无域名模式 —— 交给你自己的隧道）'
+    Write-Host '  本脚本不拉起隧道。请自行运行其中一条：' -ForegroundColor DarkGray
+    Write-Host ('    cloudflared tunnel --url http://127.0.0.1:{0}' -f $gatePort) -ForegroundColor Gray
+    Write-Host ('    ngrok http {0}' -f $gatePort) -ForegroundColor Gray
+    Write-Host '  然后把它给出的 https:// 地址发给自己即可。' -ForegroundColor DarkGray
+    LogInfo '无域名模式：跳过隧道拉起，由用户自行运行外部隧道'
+} else {
 Title '3/4 隧道'
 $cfExisting = Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue
 $needStartCf = $true
@@ -281,9 +301,21 @@ if ($needStartCf) {
         Get-Content $cfLog -Tail 8 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    $_" }
     }
 }
+}
 
 # ── 3 自检 ────────────────────────────────────────────────────
 Title '4/4 自检'
+if ($Mode -eq 'tunnel') {
+    # 无域名模式：公网地址由临时隧道决定，脚本无法预先知道，也就不做公网自检。
+    # 只确认两个本地端口在听，剩下的交给你看隧道的输出。
+    $gListen = [bool](Get-NetTCPConnection -LocalPort $gatePort -State Listen -ErrorAction SilentlyContinue)
+    $dListen = [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -eq '127.0.0.1' })
+    Write-Host ("  gate 在听 {0} : {1}" -f $gatePort, $(if ($gListen) { 'OK' } else { 'DOWN' })) -ForegroundColor $(if ($gListen) { 'Green' } else { 'Red' })
+    Write-Host ("  dsh  在听 {0} : {1}" -f $Port, $(if ($dListen) { 'OK' } else { 'DOWN' })) -ForegroundColor $(if ($dListen) { 'Green' } else { 'Red' })
+    Write-Host ('  gate 会把 Host 统一改成 localhost:{0}，临时域名怎么变都不用改 DSH 配置' -f $Port) -ForegroundColor DarkGray
+    Write-Host '  公网地址请看你那条隧道的输出（ngrok / cloudflared quick tunnel）' -ForegroundColor DarkGray
+    LogInfo ('无域名模式自检 gate=' + $gListen + ' dsh=' + $dListen)
+} else {
 # HTTP2 回源的首个请求要现建连接，可能超过 20 秒。这里主动预热并重试，
 # 避免"隧道刚起来就访问"撞在预热窗口里，表现为 502 / 超时。
 $code = '000'
@@ -311,9 +343,14 @@ switch ($code) {
 $gateOk = & curl.exe -s --max-time 15 "https://$Domain/" 2>$null
 if ($gateOk -match 'type=.password.') { Write-Host '  登录页 = 已启用（公网看不到 DSH）' -ForegroundColor Green; LogOk '登录页已启用' }
 elseif ($gateOk -match 'dsh web authentication') { Write-Host '  登录页 = ⚠ 未生效！公网能直接看到 DSH 认证页' -ForegroundColor Red; LogErr '登录页未生效：公网能直接看到 DSH 认证页' }
+}
 
 Write-Host ''
-Write-Host ("  手机地址: https://{0}/" -f $Domain) -ForegroundColor White
+if ($Mode -eq 'tunnel') {
+    Write-Host '  手机地址: 用你那条隧道给的临时域名' -ForegroundColor White
+} else {
+    Write-Host ("  手机地址: https://{0}/" -f $Domain) -ForegroundColor White
+}
 if ($ownDshPid -and (Test-Path $webLog)) {
     $m = Select-String -Path $webLog -Pattern 'dsh web:\s*(https?://\S*token=\S+)' -ErrorAction SilentlyContinue
     if ($m) {
@@ -344,7 +381,7 @@ if (-not $NoBrowser) {
 
 Write-Host ''
 Write-Host '──────────────────────────────────────────────' -ForegroundColor DarkGray
-LogInfo ('就绪 —— 手机地址 https://' + $Domain + '/ ；关窗口会清场')
+LogInfo ('就绪 —— ' + $(if ($Mode -eq 'tunnel') { '无域名模式，公网地址由隧道决定' } else { '手机地址 https://' + $Domain + '/' }) + ' ；关窗口会清场')
 Write-Host '  关闭本窗口 → 清理本脚本拉起的一切' -ForegroundColor Cyan
 if ($ownDshPid) { Write-Host ('    · dsh web (PID ' + $ownDshPid + ') 会被一起停掉') -ForegroundColor DarkGray }
 else { Write-Host '    · dsh 是复用别人的，不会被动' -ForegroundColor DarkGray }

@@ -24,7 +24,7 @@ function Head($t) { Write-Host ''; Write-Host "  $t" -ForegroundColor Cyan; Line
 
 Write-Host ''
 Write-Host '  dsh-remote-gate 安装向导' -ForegroundColor White
-Write-Host '  基于私有域名与 Cloudflare 实现的 DeepSeek Harness 远程控制' -ForegroundColor DarkGray
+Write-Host '  基于移动设备的 DSH 远端控制实现' -ForegroundColor DarkGray
 Line
 
 # ── 1. 环境检查 ────────────────────────────────────────────────
@@ -65,15 +65,31 @@ if ((Test-Path $cfgFile) -and -not $Reconfigure) {
     }
 }
 
-$defaultDomain = if ($old -and $old.domain) { $old.domain } else { 'dsh.example.com' }
-while ($true) {
-    $domain = Read-Host ("  公网域名（只写主机名，如 {0}）" -f $defaultDomain)
-    if (-not $domain) { $domain = $defaultDomain }
-    if ($domain -match '^[A-Za-z0-9][A-Za-z0-9\.\-]*$' -and $domain.Contains('.')) { break }
-    Write-Host '  格式不对，只写主机名（不要带 https:// 和路径）。中文域名请填 xn-- 开头的 punycode 形式。' -ForegroundColor Yellow
-}
-if ($domain -eq 'dsh.example.com') {
-    Write-Host '  提示：example.com 是占位域名，正式使用前记得换成你自己的。' -ForegroundColor Yellow
+Write-Host ''
+Write-Host '  你有自己的域名吗？' -ForegroundColor White
+Write-Host '    [1] 有 —— NS 已托管到 Cloudflare，走 Named Tunnel + 固定域名（推荐，稳定不花钱）' -ForegroundColor Gray
+Write-Host '    [2] 没有 —— 用 ngrok / Quick Tunnel 这类现成的临时隧道（地址每次会变）' -ForegroundColor Gray
+$modeAns = Read-Host '  选 1 或 2（回车默认 1）'
+$Mode = if ($modeAns -eq '2') { 'tunnel' } else { 'domain' }
+
+$domain = ''
+if ($Mode -eq 'domain') {
+    $defaultDomain = if ($old -and $old.domain) { $old.domain } else { 'dsh.example.com' }
+    while ($true) {
+        $domain = Read-Host ("  公网域名（只写主机名，如 {0}）" -f $defaultDomain)
+        if (-not $domain) { $domain = $defaultDomain }
+        if ($domain -match '^[A-Za-z0-9][A-Za-z0-9\.\-]*$' -and $domain.Contains('.')) { break }
+        Write-Host '  格式不对，只写主机名（不要带 https:// 和路径）。中文域名请填 xn-- 开头的 punycode 形式。' -ForegroundColor Yellow
+    }
+    if ($domain -eq 'dsh.example.com') {
+        Write-Host '  提示：example.com 是占位域名，正式使用前记得换成你自己的。' -ForegroundColor Yellow
+    }
+} else {
+    Write-Host ''
+    Write-Host '  明白。切到无域名模式：' -ForegroundColor DarkGray
+    Write-Host '    · gate 转发时把 Host 统一改成 localhost:<dsh端口>，并剥掉 Origin 与 sec-fetch-*' -ForegroundColor DarkGray
+    Write-Host '    · 所以临时域名每次都变，也不用改 DSH 的 trustedHosts' -ForegroundColor DarkGray
+    Write-Host '    · 代价：地址会变，得每次把新地址发给自己' -ForegroundColor DarkGray
 }
 
 $defaultPort = if ($old -and $old.dshPort) { $old.dshPort } else { 3080 }
@@ -95,8 +111,16 @@ if ($prompt -match '^[Yy]') {
 # ── 3. 生成 ────────────────────────────────────────────────────
 Head '3/4 生成配置与凭证'
 
-$cfgJson = & node -e "const fs=require('fs');fs.writeFileSync(process.argv[1],JSON.stringify({domain:process.argv[2],dshPort:Number(process.argv[3])},null,2)+'\n')" $cfgFile $domain $dshPort
-if ($LASTEXITCODE -ne 0) { Write-Host '  写 config.json 失败' -ForegroundColor Red; exit 1 }
+# 注意：不能用位置参数传值 —— PowerShell 会把空字符串参数整个吞掉，
+# 导致 node 收到的 argv 错位（实测会把端口写成 domain）。改用环境变量。
+$env:DSH_GATE_CFG    = $cfgFile
+$env:DSH_GATE_MODE   = $Mode
+$env:DSH_GATE_DOMAIN = $domain
+$env:DSH_GATE_PORT   = "$dshPort"
+& node -e "const fs=require('fs');const c=process.env;fs.writeFileSync(c.DSH_GATE_CFG,JSON.stringify({mode:c.DSH_GATE_MODE,domain:c.DSH_GATE_DOMAIN,dshPort:Number(c.DSH_GATE_PORT)},null,2)+'\n')"
+$cfgOk = ($LASTEXITCODE -eq 0)
+Remove-Item Env:DSH_GATE_CFG,Env:DSH_GATE_MODE,Env:DSH_GATE_DOMAIN,Env:DSH_GATE_PORT -ErrorAction SilentlyContinue
+if (-not $cfgOk) { Write-Host '  写 config.json 失败' -ForegroundColor Red; exit 1 }
 Write-Host '  config.json       已生成 ✓' -ForegroundColor Green
 
 $gen = (& node (Join-Path $root 'tools\mkpass.js') gen) | ConvertFrom-Json
@@ -127,18 +151,34 @@ try {
 
 Line
 Write-Host ''
-Write-Host '  还差三步（本向导不替你做）：' -ForegroundColor Cyan
-Write-Host ''
-Write-Host '  ① Cloudflare 隧道' -ForegroundColor White
-Write-Host ('     参照 examples\cloudflared-config.yml，把 hostname 改成 {0}' -f $domain) -ForegroundColor DarkGray
-Write-Host '     service 指向 http://127.0.0.1:3081（gate 的端口，不是 dsh 的 3080）' -ForegroundColor DarkGray
-Write-Host ''
-Write-Host '  ② DSH 侧放行域名' -ForegroundColor White
-Write-Host '     把 examples\cordis.patch.yml 的内容追加到' -ForegroundColor DarkGray
-Write-Host '     %USERPROFILE%\.dsh\profiles\web\cordis.patch.yml' -ForegroundColor DarkGray
-Write-Host ''
-Write-Host '  ③ 启动' -ForegroundColor White
-Write-Host '     双击 tools\CF-DSHM.cmd' -ForegroundColor DarkGray
+if ($Mode -eq 'tunnel') {
+    Write-Host '  还差两步（本向导不替你做）：' -ForegroundColor Cyan
+    Write-Host ''
+    Write-Host '  ① 起一条临时隧道，指向 gate 的 3081' -ForegroundColor White
+    Write-Host '     二选一：' -ForegroundColor DarkGray
+    Write-Host '       cloudflared tunnel --url http://127.0.0.1:3081     （免费、无需登录、地址每次变）' -ForegroundColor Gray
+    Write-Host '       ngrok http 3081                                     （要注册，免费版有配额和拦截页）' -ForegroundColor Gray
+    Write-Host '     它会打印一个 https://xxxx 的地址，那就是你的入口。' -ForegroundColor DarkGray
+    Write-Host ''
+    Write-Host '  ② 启动 gate' -ForegroundColor White
+    Write-Host '     双击 tools\CF-DSHM.cmd（无域名模式下它不会再拉起 cloudflared）' -ForegroundColor DarkGray
+    Write-Host ''
+    Write-Host '  不需要改 DSH 配置 —— gate 会把 Host 统一成 localhost，' -ForegroundColor Green
+    Write-Host '  临时域名怎么变都不用动 trustedHosts。' -ForegroundColor Green
+} else {
+    Write-Host '  还差三步（本向导不替你做）：' -ForegroundColor Cyan
+    Write-Host ''
+    Write-Host '  ① Cloudflare 隧道' -ForegroundColor White
+    Write-Host ('     参照 examples\cloudflared-config.yml，把 hostname 改成 {0}' -f $domain) -ForegroundColor DarkGray
+    Write-Host '     service 指向 http://127.0.0.1:3081（gate 的端口，不是 dsh 的 3080）' -ForegroundColor DarkGray
+    Write-Host ''
+    Write-Host '  ② DSH 侧放行域名' -ForegroundColor White
+    Write-Host '     把 examples\cordis.patch.yml 的内容追加到' -ForegroundColor DarkGray
+    Write-Host '     %USERPROFILE%\.dsh\profiles\web\cordis.patch.yml' -ForegroundColor DarkGray
+    Write-Host ''
+    Write-Host '  ③ 启动' -ForegroundColor White
+    Write-Host '     双击 tools\CF-DSHM.cmd' -ForegroundColor DarkGray
+}
 Write-Host ''
 Write-Host '  详细步骤见 docs\01-从零搭起来.md' -ForegroundColor DarkGray
 Write-Host ''

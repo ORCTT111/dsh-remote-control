@@ -2,7 +2,7 @@
   "name": "dsh-remote-gate",
   "version": "1.0.0",
   "private": true,
-  "description": "基于私有域名与 Cloudflare 实现的 DeepSeek Harness 远程控制 —— 设备白名单鉴权门",
+  "description": "基于移动设备的 DSH 远端控制实现 —— 设备白名单鉴权门",
   "license": "MIT",
   "engines": {
     "node": ">=18"
