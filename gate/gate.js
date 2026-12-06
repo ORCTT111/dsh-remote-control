@@ -597,7 +597,7 @@ function grant(res, dev, extraCookies, req) {
     `${C_SESS}=${sess}; Path=/; HttpOnly; Secure; Max-Age=${Math.floor(SESS_TTL/1000)}`,
   ];
   if (dev) {
-    cookies.push(`${C_DEVICE}=${dev.id}; Path=/; HttpOnly; Secure; Max-Age=${DEVICE_TTL}`);
+    cookies.push(`${C_DEVICE}=${dev.id}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${DEVICE_TTL}`);
   }
   // 代签 DSH 自己的认证 cookie，通过 gate 的设备就不必再手工配 token
   if (req) {
@@ -827,7 +827,7 @@ const server = http.createServer(async (req, res) => {
       const { page: pg2, sess: sess2 } = issuePair();
       res.writeHead(303, { location: '/', 'set-cookie': (() => { const _c = [`${C_PAGE}=${pg2}; Path=/; HttpOnly; Secure; Max-Age=${Math.floor(TICKET_MS/1000)}`,
         `${C_SESS}=${sess2}; Path=/; HttpOnly; Secure; Max-Age=${Math.floor(SESS_TTL/1000)}`,
-        `${C_DEVICE}=${newest.id}; Path=/; HttpOnly; Secure; Max-Age=${DEVICE_TTL}`,]; if (!hasDshAuth(jars)) { const _d = makeDshSetCookie(req); if (_d) _c.push(_d); } return _c; })(), 'cache-control': 'no-store' });
+        `${C_DEVICE}=${newest.id}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${DEVICE_TTL}`,]; if (!hasDshAuth(jars)) { const _d = makeDshSetCookie(req); if (_d) _c.push(_d); } return _c; })(), 'cache-control': 'no-store' });
       return res.end();
     }
     // 有会话（本机刚登录过）也放行
@@ -963,8 +963,19 @@ if (process.argv.includes('--set-temp-passwords')) {
   process.exit(0);
 } else if (process.argv.includes('--remove-device')) {
   const id = arg('remove-device', '');
+  // 空字符串会让 startsWith('') 恒为 true，等于把整张白名单删光。
+  // 这个坑很隐蔽：命令看起来成功了，输出「删除 N 台，剩 0 台」。
+  if (!id) {
+    console.error('需要设备 id 前缀。先用 --list-devices 看，再填前几位。');
+    console.error('想把白名单清空，请用 --reset-devices（那条是故意清空的）。');
+    process.exit(1);
+  }
   const list = loadDevices();
   const kept = list.filter((d) => !d.id.startsWith(id));
+  if (kept.length === list.length) {
+    console.error('没有设备的 id 以 "' + id + '" 开头，白名单未改动。');
+    process.exit(1);
+  }
   saveDevices(kept);
   console.log(`删除 ${list.length - kept.length} 台，剩 ${kept.length} 台`);
   process.exit(0);

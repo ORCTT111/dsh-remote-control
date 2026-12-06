@@ -4,6 +4,71 @@
 
 不是又一个隧道工具。它解决的是「隧道打通之后，怎么不让别人也进来」这个问题：一条 Cloudflare 隧道 + 一道零依赖的鉴权门（`gate.js`），把整台机器的 DSH 藏在一个只有你自己设备能进的私有域名后面。
 
+---
+
+## 三步走起来
+
+### 先花 10 秒决定走哪条路
+
+| 你的情况 | 走 | 要准备 |
+|---|---|---|
+| 有个域名，能把它迁到 Cloudflare 管 DNS | **模式 A**（推荐，天天用） | 域名，15 分钟 |
+| 没域名，或者只想先试一下 | **模式 B**（临时用） | 不用准备什么 |
+
+不确定就选 **B**——先跑通再说，之后想升到 A 随时可以。
+
+### 第 1 步：拿代码
+
+```powershell
+git clone https://github.com/ORCTT111/dsh-remote-control.git
+cd dsh-remote-control
+```
+
+没有 git 就点右上角 **Code → Download ZIP**，解压后在该目录打开 PowerShell。
+
+### 第 2 步：跑向导
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\install.ps1
+```
+
+它会依次问你：**有没有域名** → **dsh 端口**（不填就 3080）→ **要不要自定义主密码**（不填就随机生成）。
+
+跑完会打印 **1 个主密码 + 3 个临时密码**。**现在就抄下来**，它只显示这一次，之后磁盘上只有哈希。
+
+> 想手动改密码：再跑一次向导，或 `node gate\mkpass.js set-master 新密码`。
+
+### 第 3 步：按你选的模式做完最后一段
+
+**模式 A（有域名）** —— 三件事：
+
+1. 照 `examples\cloudflared-config.yml` 写 `C:\Users\<你>\.cloudflared\config.yml`，把 `service` 指向 `http://127.0.0.1:3081`
+2. 把 `examples\cordis.patch.yml` 追加到 `%USERPROFILE%\.dsh\profiles\web\cordis.patch.yml`
+3. 双击 `tools\CF-DSHM.cmd`
+
+**模式 B（没域名）** —— 两件事：
+
+1. 开一个窗口跑临时隧道（二选一）：
+   ```powershell
+   build\cf\cloudflared.exe tunnel --url http://127.0.0.1:3081   # 免登录，无拦截页
+   ngrok http 3081                                                # 有固定域名，但首次要点一次警告页
+   ```
+2. 双击 `tools\CF-DSHM.cmd`
+
+它打印的那个 `https://xxxx` 就是你的入口。**DSH 那边一行都不用改**。
+
+### 怎么知道成功了
+
+手机上打开那个地址，应该看到一句「此网页为私人 DSH 服务端」+ 一个「临时白名单入口」按钮。
+
+点进去输三个临时密码 → 进 DSH 主界面。这就是全部。
+
+卡在哪一步了 → [排障表](docs/04-日常运维.md#排障表)，或看窗口里滚动的实时日志。
+
+---
+
+## 它解决什么
+
 ```
 手机浏览器
    │  HTTPS + 你自己的域名
@@ -58,6 +123,35 @@ gate.js :3081  ← 唯一的门：设备白名单 + 限时临时通行 + 代签 
 ```
 
 向导里选 `[2] 没有域名` 就会自动切到这个模式，`gate.js` 会用 `--forward-host localhost:<端口>` 启动。
+
+### 用临时隧道的话，三件事必须知道
+
+**① 换域名 = 白名单重建，不是"稍微麻烦一点"**
+
+设备白名单靠 `dsh_device` cookie，而 cookie 按域名隔离。临时隧道的域名一变，浏览器就当它是另一个网站，没有那张 cookie → **等于一台全新设备 → 要重新验证**。Quick Tunnel 每次重启都换域名，所以每次都要重新登记。
+
+**② ngrok 免费版给 1 个固定域名，用它**
+
+在 ngrok 后台预留一个 `xxx.ngrok-free.app`，配合它启动：
+
+```powershell
+ngrok http 3081 --url xxx.ngrok-free.app
+```
+
+域名固定后 cookie 就保住了，设备白名单不会白建。这是无域名模式下唯一「能用得久」的路子。
+
+**③ ngrok 有拦截页，第一次要手点**
+
+浏览器打开 ngrok 地址会先看到它的警告页，点一次 **Visit Site** 才进 gate；点过之后同一浏览器不再出现（它自己会种 cookie）。
+
+`ngrok-skip-browser-warning` 这个头是给**客户端**发的，浏览器没法替你加，所以躲不掉这一次点击。**Quick Tunnel 没有拦截页**——要「零输入直达」，选 Quick Tunnel 而不是 ngrok。
+
+| | Cloudflare Quick Tunnel | ngrok 免费版 |
+|---|---|---|
+| 拦截页 | 无 | 有（首次点一次） |
+| 固定域名 | 无 | 有 1 个保留域名 |
+| 登录 | 不需要 | 要注册 |
+| 适合 | 临时用一次 | 想长期用但没域名 |
 
 ## 快速开始
 
@@ -114,7 +208,7 @@ powershell -ExecutionPolicy Bypass -File tools\install.ps1
 | 方案 | 死因 |
 |---|---|
 | Tailscale / ZeroTier | 要国外账号；手机端要装 VPN |
-| ngrok 免费版 | 配额 + 随机域名 + 拦截页 |
+| ngrok 免费版 | 配额 + 随机域名 + **浏览器拦截页**（首次要点一次，且换域名会丢设备 cookie） |
 | frp 服务商 | 校园网/企业网关按目标 IP 拉黑 |
 | IPv6 直连 + DDNS | 边界设备 DROP 入站；本机自测通、外部全超时 |
 | localtunnel | `loca.lt` 无 AAAA，纯 IPv6 移动网络到不了 |
@@ -136,10 +230,31 @@ examples/           隧道配置与 DSH 配置模板
 
 ## 文档
 
-- [从零搭起来](docs/01-从零搭起来.md) —— 15 分钟走完全程
-- [安全模型](docs/02-安全模型.md) —— 四层防线、交叉验证结论、已知边界
+**第一次用，从第一篇开始：**
+
+- [五分钟上手](docs/00-五分钟上手.md) —— 纯操作，不讲原理，每步都说"做完应该看到什么"
+- [从零搭起来](docs/01-从零搭起来.md) —— 完整部署，含验证方法和常见分支
+- [安全模型](docs/02-安全模型.md) —— 四层防线、两种模式的信任边界、交叉验证结论
 - [踩坑记录](docs/03-踩坑记录.md) —— 十二条，每一条都对应一次真实翻车
 - [日常运维](docs/04-日常运维.md) —— 加设备、看日志、排障表
+
+## 术语速查
+
+看到这些词不用去搜，这里就是这个项目里的意思：
+
+| 词 | 大白话 |
+|---|---|
+| **dsh web** | DeepSeek Harness 的网页服务，默认只在自己电脑的 `127.0.0.1:3080` 上跑，外面访问不到 |
+| **gate**（`gate.js`） | 本项目的门房。所有外部请求先过它，它决定放不放行 |
+| **隧道**（tunnel） | 让外网能访问你电脑的一条出站通道。不开端口、不需要公网 IP |
+| **Named Tunnel** | Cloudflare 的正式隧道，配自己域名，地址固定。要域名 + 15 分钟配置 |
+| **Quick Tunnel** | Cloudflare 的临时隧道，一条命令起来，**免登录**，但地址每次都变 |
+| **trustedHosts** | DSH 的一张白名单："只认这些域名发来的请求"。配错了 `/api` 全 403 |
+| **punycode**（`xn--` 开头） | 中文域名的编码形式。DSH 的配置里必须写这个，不能写中文 |
+| **authority** | 请求的"身份"，这里是纯主机名（如 `dsh.example.com`），不带 `https://` |
+| **设备 cookie**（`dsh_device`） | 一台设备通过验证后拿到的小票，180 天有效。凭它下次直接进 |
+| **临时通行** | 用三个临时密码换 30 分钟访问权，到点自动作废 |
+| **WebSocket / WS** | 浏览器和服务端保持长连接的方式。DSH 靠它推消息，断开就会显示「重新连接中」 |
 
 ## 免责
 

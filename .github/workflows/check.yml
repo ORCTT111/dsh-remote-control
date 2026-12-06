@@ -70,7 +70,7 @@ jobs:
           Write-Host "未发现敏感信息"
 
       # ── gate 能不能真的起来（不配域名也能启动，只是不打印手机地址）──
-      - name: 冒烟测试
+      - name: 冒烟测试（有域名模式）
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force gate | Out-Null
@@ -82,3 +82,48 @@ jobs:
           Stop-Process -Id $p.Id -Force
           Write-Host "首次访问返回 $code（期望 401 = 初始化引导）"
           if ($code -ne '401') { exit 1 }
+
+      # ── 无域名模式：核心是「转发时 Host 被改写、Origin 与 sec-fetch-* 被剥掉」──
+      - name: 冒烟测试（无域名模式 --forward-host）
+        shell: pwsh
+        run: |
+          # 假上游：把收到的请求头记下来，用来断言 gate 到底改了什么
+          @'
+          require("http").createServer((q, s) => {
+            const pick = {};
+            for (const [k, v] of Object.entries(q.headers)) pick[k] = v;
+            require("fs").writeFileSync("upstream-hdrs.json", JSON.stringify(pick, null, 2));
+            s.writeHead(200); s.end("ok");
+          }).listen(3997);
+          '@ | Set-Content -Path tools/_fake-upstream.js -Encoding utf8
+
+          $fake = Start-Process node -ArgumentList 'tools/_fake-upstream.js' -PassThru -NoNewWindow
+          $gate = Start-Process node -ArgumentList 'gate/gate.js','--port','3998','--upstream','3997','--forward-host','localhost:3080' -PassThru -NoNewWindow
+          Start-Sleep -Seconds 2
+
+          $h = 'random-test.ngrok-free.app'
+          $hd = 'reg-hdrs.txt'
+          & curl.exe -sS -D $hd -o NUL -H "Host: $h" -H 'cf-connecting-ip: 203.0.113.5' `
+            -X POST -d 'password=test-only-password&label=ci' 'http://127.0.0.1:3998/__gate/register' | Out-Null
+          $ck = (Get-Content $hd | Where-Object { $_ -match '^set-cookie: ' } | ForEach-Object {
+            $m = [regex]::Match($_, '^set-cookie: ([^=]+)=([^;]*)')
+            if ($m.Success) { "$($m.Groups[1].Value)=$($m.Groups[2].Value)" } }) -join '; '
+          if (-not $ck) { Write-Host '::error::登记没拿到 cookie'; exit 1 }
+
+          # 模拟最坏情况：随机域名 + 跨站 Origin + cross-site 标记
+          & curl.exe -sS -o NUL -H "Host: $h" -H 'Origin: https://evil.example' `
+            -H 'sec-fetch-site: cross-site' -H 'cf-connecting-ip: 203.0.113.5' `
+            -H "Cookie: $ck" 'http://127.0.0.1:3998/api/probe' | Out-Null
+          Start-Sleep -Milliseconds 500
+
+          Stop-Process -Id $gate.Id -Force -ErrorAction SilentlyContinue
+          Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue
+
+          if (-not (Test-Path 'upstream-hdrs.json')) { Write-Host '::error::上游没收到请求（gate 没放行？）'; exit 1 }
+          $u = Get-Content 'upstream-hdrs.json' -Raw | ConvertFrom-Json
+          $fail = @()
+          if ($u.host -ne 'localhost:3080') { $fail += "Host 未改写，实际=$($u.host)" }
+          if ($u.origin) { $fail += "Origin 未剥掉，实际=$($u.origin)" }
+          if ($u.'sec-fetch-site') { $fail += "sec-fetch-site 未剥掉" }
+          if ($fail.Count) { $fail | ForEach-Object { Write-Host "::error::$_" }; exit 1 }
+          Write-Host '无域名模式：Host 已改写为 localhost:3080，Origin 与 sec-fetch-site 已剥除 ✓'
