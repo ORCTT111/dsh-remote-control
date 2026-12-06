@@ -1,0 +1,22 @@
+# Cloudflare Tunnel 配置模板
+# 放到 C:\Users\<你>\.cloudflared\config.yml
+#
+# 三个要点：
+#   1. service 写 127.0.0.1，不要写 localhost（某些系统会解析到 IPv6，导致 502）
+#   2. protocol 用 http2：QUIC 在部分网络下控制流会被干扰，precheck 显示通过也照样失败
+#   3. 最后那条 http_status:404 必须留，否则不匹配的 Host 会落到默认 service
+
+tunnel: <TUNNEL_ID>
+credentials-file: C:\Users\<你>\.cloudflared\<TUNNEL_ID>.json
+no-autoupdate: true
+protocol: http2
+
+ingress:
+  - hostname: dsh.example.com
+    service: http://127.0.0.1:3081
+    originRequest:
+      noTLSVerify: false
+      # 把 Host 改写成公网域名：gate 转发时靠它判断 authority，
+      # DSH 的 /api 三道门也靠它匹配 trustedHosts
+      httpHostHeader: dsh.example.com
+  - service: http_status:404

@@ -1,0 +1,16 @@
+# DSH 侧配置：追加到 %USERPROFILE%\.dsh\profiles\web\cordis.patch.yml
+#
+# 只需要这一条。原因：Cloudflare Tunnel 和 gate 都保留原始 Host，
+# 所以 DSH 的 /api 三道门里只需要过"Host 在 trustedHosts 名单"这一道，
+# Origin 天然与 Host 同源。
+#
+# 不配这一条的症状：页面能打开，但所有 /api 返回 403，前端一片空白或一直转圈。
+
+- id: connection
+  name: '@deepseek-ai/dsh-client-connection'
+  config:
+    # 必须是公网域名（host 部分，不带协议和端口）。
+    # 中文域名要写 punycode 形式（xn-- 开头），不要写中文。
+    trustedHosts:
+      - dsh.example.com
+    cookieMaxAgeDays: 30

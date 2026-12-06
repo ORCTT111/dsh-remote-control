@@ -1,0 +1,31 @@
+# ── 运行时数据：绝不入库 ──
+gate/gate-password.json
+gate/gate-temp-passwords.json
+gate/gate-devices.json
+gate/gate-credentials.json
+gate/gate-access.log
+gate/gate-audit.log
+gate/gate.log
+gate/gate.err
+gate/gate-access.log.1
+gate/gate-audit.log.1
+gate/.cf-token
+logs/
+build/
+config.json
+*.bak-*
+*.prev
+
+# ── 云端/本地凭据 ──
+.cloudflared/
+.credentials.yaml
+.env
+*.pem
+*.key
+
+# ── 编辑器 / 系统 ──
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.tmp

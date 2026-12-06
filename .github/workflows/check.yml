@@ -1,0 +1,84 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # ── JS 语法（gate 零依赖，不做 npm install）──
+      - name: JavaScript 语法
+        run: |
+          node --check gate/gate.js
+          node --check tools/mkpass.js
+          node -e "const p=require('./package.json'); if(!p.engines||!p.engines.node) process.exit(1); console.log('package.json ok')"
+
+      # ── PowerShell 语法 + BOM（丢 BOM 会让 PS 5.1 按 GBK 读，中文全崩）──
+      - name: PowerShell 语法与编码
+        shell: pwsh
+        run: |
+          $errs = @()
+          foreach ($f in (Get-ChildItem -Recurse -Filter *.ps1)) {
+            $e = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e)
+            if ($e -and $e.Count) { $errs += "$($f.Name): $($e[0].Message)" }
+            $b = [System.IO.File]::ReadAllBytes($f.FullName)
+            $hasBom = ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
+            if (-not $hasBom) { $errs += "$($f.Name): 缺少 UTF-8 BOM" }
+          }
+          if ($errs.Count) { $errs | ForEach-Object { Write-Host "::error::$_" }; exit 1 }
+          Write-Host "PowerShell 检查通过"
+
+      # ── 防手滑：别把自家的域名 / token / 路径提交上来 ──
+      - name: 敏感信息扫描
+        shell: pwsh
+        run: |
+          $patterns = [ordered]@{
+            '硬编码 punycode 域名' = 'xn--[a-z0-9]{8,}'
+            'Cloudflare API Token' = 'cfut_[A-Za-z0-9_\-]{20,}'
+            'Cloudflare ID（32 hex）' = '\b[0-9a-f]{32}\b'
+            '真实用户目录'          = 'C:\\Users\\(?!<)[A-Za-z0-9]'
+            '隧道 UUID'             = '\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'
+            'DSH secret'            = 'secret:\s*[A-Za-z0-9_\-]{40,}'
+          }
+          # 跳过 .git / node_modules / .github（workflow 里写的是规则本身，不是密钥）
+          $skip = @('\\\.git\\', '\\node_modules\\', '\\\.github\\')
+          $hit = @()
+          foreach ($f in (Get-ChildItem -Recurse -File | Where-Object {
+                $p = $_.FullName
+                -not ($skip | Where-Object { $p -match $_ })
+              })) {
+            if ($f.Extension -in @('.png', '.jpg', '.ico', '.exe', '.zip')) { continue }
+            $text = Get-Content $f.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+            if (-not $text) { continue }
+            foreach ($k in $patterns.Keys) {
+              if ($text -match $patterns[$k]) {
+                $hit += "$($f.Name)：疑似$k"
+              }
+            }
+          }
+          if ($hit.Count) { $hit | ForEach-Object { Write-Host "::error::$_" }; exit 1 }
+          Write-Host "未发现敏感信息"
+
+      # ── gate 能不能真的起来（不配域名也能启动，只是不打印手机地址）──
+      - name: 冒烟测试
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force gate | Out-Null
+          node tools/mkpass.js set-master "test-only-password"
+          node tools/mkpass.js set-temp "aaaa1111" "bbbb2222" "cccc3333"
+          $p = Start-Process node -ArgumentList 'gate/gate.js','--port','3999' -PassThru -NoNewWindow
+          Start-Sleep -Seconds 2
+          $code = & curl.exe -s -o NUL -w '%{http_code}' -H 'cf-connecting-ip: 203.0.113.1' -H 'Accept: text/html' 'http://127.0.0.1:3999/'
+          Stop-Process -Id $p.Id -Force
+          Write-Host "首次访问返回 $code（期望 401 = 初始化引导）"
+          if ($code -ne '401') { exit 1 }
