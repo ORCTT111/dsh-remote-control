@@ -1,180 +1,152 @@
 # 基于移动设备的 DSH 远端控制实现
 
-> 出门在外，用手机浏览器操作家里电脑上的 [DeepSeek Harness](https://github.com/deepseek-ai)——完整 Web UI，不是阉割版，不占公网 IP，不开任何入站端口。
+通过移动设备浏览器远程访问运行于主机的 [DeepSeek Harness](https://github.com/deepseek-ai)，获得完整 Web 界面，无需公网 IP，无需开放任何入站端口。
 
-不是又一个隧道工具。它解决的是「隧道打通之后，怎么不让别人也进来」这个问题：一条 Cloudflare 隧道 + 一道零依赖的鉴权门（`gate.js`），把整台机器的 DSH 藏在一个只有你自己设备能进的私有域名后面。
+本项目解决的并非隧道连通性问题，而是隧道连通之后的访问控制问题：外部地址一旦可达，如何确保仅授权设备能够进入。实现方式为 Cloudflare 隧道前置一道零依赖鉴权门（`gate.js`），将 DSH 完整服务收敛到单一受控入口之后。
 
----
+```
+移动设备浏览器
+   │  HTTPS + 自有域名
+   ▼
+Cloudflare 边缘
+   │  出站隧道（无入站端口，无公网 IP 要求）
+   ▼
+cloudflared
+   │  HTTP + WebSocket
+   ▼
+gate.js :3081        鉴权门：设备白名单 / 限时通行 / 代签 DSH 认证
+   │  HTTP + WebSocket
+   ▼
+127.0.0.1:3080       dsh web（仅绑定回环地址，不修改 DSH 源码）
+```
 
-## 三步走起来
+## 快速开始
 
-### 先花 10 秒决定走哪条路
+### 模式选择
 
-| 你的情况 | 走 | 要准备 |
+| 条件 | 推荐模式 | 前置要求 |
 |---|---|---|
-| 有个域名，能把它迁到 Cloudflare 管 DNS | **模式 A**（推荐，天天用） | 域名，15 分钟 |
-| 没域名，或者只想先试一下 | **模式 B**（临时用） | 不用准备什么 |
+| 持有可迁移至 Cloudflare 的域名 | **A：自有域名**（推荐长期使用） | 域名，约 15 分钟配置 |
+| 无域名，或仅需验证可行性 | **B：临时隧道** | 无 |
 
-不确定就选 **B**——先跑通再说，之后想升到 A 随时可以。
+无法判断时选择模式 B，后续可平滑迁移至模式 A。
 
-### 第 1 步：拿代码
+### 第一步：获取代码
 
 ```powershell
 git clone https://github.com/ORCTT111/dsh-remote-control.git
 cd dsh-remote-control
 ```
 
-没有 git 就点右上角 **Code → Download ZIP**，解压后在该目录打开 PowerShell。
+未安装 Git 时，可在仓库页面选择 **Code → Download ZIP**，解压后在目录内执行 `powershell`。
 
-### 第 2 步：跑向导
+### 第二步：运行安装向导
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\install.ps1
 ```
 
-它会依次问你：**有没有域名** → **dsh 端口**（不填就 3080）→ **要不要自定义主密码**（不填就随机生成）。
+向导依次询问：是否持有域名、dsh 端口（默认 3080）、是否自定义主密码（默认随机生成）。
 
-跑完会打印 **1 个主密码 + 3 个临时密码**。**现在就抄下来**，它只显示这一次，之后磁盘上只有哈希。
+完成后输出一个主密码与三个临时密码。该明文仅显示一次，磁盘上只保留 scrypt 哈希，须立即记录。
 
-> 想手动改密码：再跑一次向导，或 `node gate\mkpass.js set-master 新密码`。
+> 修改密码：重新运行向导，或执行 `node gate\mkpass.js set-master <新密码>`。
 
-### 第 3 步：按你选的模式做完最后一段
+### 第三步：按所选模式完成配置
 
-**模式 A（有域名）** —— 三件事：
+**模式 A（自有域名）**
 
-1. 照 `examples\cloudflared-config.yml` 写 `C:\Users\<你>\.cloudflared\config.yml`，把 `service` 指向 `http://127.0.0.1:3081`
-2. 把 `examples\cordis.patch.yml` 追加到 `%USERPROFILE%\.dsh\profiles\web\cordis.patch.yml`
-3. 双击 `tools\CF-DSHM.cmd`
+1. 参照 `examples\cloudflared-config.yml` 编写 `C:\Users\<用户名>\.cloudflared\config.yml`，`service` 指向 `http://127.0.0.1:3081`。
+2. 将 `examples\cordis.patch.yml` 追加至 `%USERPROFILE%\.dsh\profiles\web\cordis.patch.yml`。
+3. 双击 `tools\CF-DSHM.cmd`。
 
-**模式 B（没域名）** —— 两件事：
+**模式 B（临时隧道）**
 
-1. 开一个窗口跑临时隧道（二选一）：
+1. 在独立窗口启动隧道，二选一：
+
    ```powershell
-   build\cf\cloudflared.exe tunnel --url http://127.0.0.1:3081   # 免登录，无拦截页
-   ngrok http 3081                                                # 有固定域名，但首次要点一次警告页
+   build\cf\cloudflared.exe tunnel --url http://127.0.0.1:3081   # 无需登录，无拦截页
+   ngrok http 3081                                                # 支持固定域名，首次访问需手动确认
    ```
-2. 双击 `tools\CF-DSHM.cmd`
 
-它打印的那个 `https://xxxx` 就是你的入口。**DSH 那边一行都不用改**。
+2. 双击 `tools\CF-DSHM.cmd`。
 
-### 怎么知道成功了
+隧道输出的 `https://` 地址即为访问入口。此模式下 DSH 侧无需任何配置修改。
 
-手机上打开那个地址，应该看到一句「此网页为私人 DSH 服务端」+ 一个「临时白名单入口」按钮。
+### 验证
 
-点进去输三个临时密码 → 进 DSH 主界面。这就是全部。
+在移动设备上打开入口地址，应显示「此网页为私人 DSH 服务端」及「临时白名单入口」按钮。输入三个临时密码后进入 DSH 主界面。
 
-卡在哪一步了 → [排障表](docs/04-日常运维.md#排障表)，或看窗口里滚动的实时日志。
+若未能进入，参见[排障表](docs/04-日常运维.md#排障表)，或查看启动器窗口中的实时日志。
 
----
+## 设计取舍
 
-## 它解决什么
-
-```
-手机浏览器
-   │  HTTPS + 你自己的域名
-   ▼
-Cloudflare 边缘 ──── 免费版够用，无流量配额，无拦截页
-   │  出站隧道（不开入站端口，不需要公网 IP）
-   ▼
-cloudflared（后台进程）
-   │  HTTP + WebSocket
-   ▼
-gate.js :3081  ← 唯一的门：设备白名单 + 限时临时通行 + 代签 DSH 认证
-   │  HTTP + WebSocket
-   ▼
-127.0.0.1:3080  ←  dsh web（只绑回环，一行代码都不用改）
-```
-
-## 它解决什么
-
-| 你想要的 | 现成方案的问题 |
+| 需求 | 现有方案的限制 |
 |---|---|
-| 固定域名、能长期用 | ngrok 免费版随机域名 + 浏览器拦截页；Quick Tunnel 每次重启就变 |
-| 不让别人进 | 光有隧道等于把 DSH 晾公网上——DSH 自己的登录页不设防爆破 |
-| 手机上一开就进 | 每次输密码太烦；Passkey 在部分国产浏览器上根本不可用 |
-| 不占公网 IP | 家宽没有公网 IP；校园网/企业网关会按目标 IP 拉黑 |
-| 本地永远能用 | 隧道挂了不能连累本机 DSH |
+| 固定地址、长期可用 | ngrok 免费版提供随机域名与浏览器拦截页；Quick Tunnel 每次重启变更地址 |
+| 限制访问者 | 仅建立隧道等同于将 DSH 暴露于公网；DSH 自身登录页不设防爆破 |
+| 移动端免输入进入 | 重复输入密码体验不佳；Passkey 在部分国产浏览器不可用 |
+| 无公网 IP | 多数家宽无公网 IPv4；部分网络环境按目标 IP 屏蔽入站 |
+| 本地服务不受影响 | 隧道故障不应影响本机 DSH 的正常使用 |
 
-## 它做了什么
+## 实现要点
 
-- **设备白名单**：通过一次验证的设备拿到一张 180 天的 cookie，之后打开域名直接进，零输入
-- **限时临时通行**：三个临时密码换 30 分钟；到点浏览器自动回到登录门，凭证在服务端作废
-- **代签 DSH 认证**：gate 读 DSH 自己的 secret 签出合法 cookie，所以通过 gate 的设备不必再手工配 token
-- **双层限速**：按来源 IP 一层，全局一层（只按 IP 会被 IPv6 `/64` 换地址绕过——实测过）
-- **准入状态全在服务端**：三个内存 Map（键是 24 字节随机）+ 白名单文件。客户端伪造成什么样的 cookie 都没用
+- **设备白名单**：通过一次验证的设备获得有效期 180 天的 cookie，此后访问无需任何输入。
+- **限时临时通行**：三个临时密码换取 30 分钟访问权，到期后凭证在服务端作废，浏览器自动返回登录门。
+- **代签 DSH 认证**：gate 读取 DSH 自身的 secret 签发合法 cookie，通过鉴权的设备无需手工配置 token。
+- **双层限速**：按来源 IP 与全局两个维度限速。仅按 IP 限速可被 IPv6 `/64` 地址轮换绕过。
+- **准入状态集中于服务端**：三个内存映射表（键为 24 字节随机值）与一个白名单文件。客户端构造的任意 cookie 均无法通过校验。
 
 ## 两种部署模式
 
-| | **有自己域名** | **没有域名** |
+| 项 | 模式 A：自有域名 | 模式 B：临时隧道 |
 |---|---|---|
-| 上游 | Cloudflare Named Tunnel | ngrok / Cloudflare Quick Tunnel |
-| 入口地址 | 固定 `dsh.你的域名.com` | 每次重启都变 |
-| DSH 侧配置 | 要把域名写进 `trustedHosts` | **一行都不用改** |
-| 长期稳定 | 好，可以天天用 | 地址变了得重新发给自己 |
-| 成本 | 一个域名 | 免费（Quick Tunnel 连登录都不用） |
+| 上游 | Cloudflare Named Tunnel | ngrok 或 Cloudflare Quick Tunnel |
+| 入口地址 | 固定，如 `dsh.example.com` | 每次重启变更 |
+| DSH 侧配置 | 需将域名写入 `trustedHosts` | 无需修改 |
+| 长期可用性 | 高 | 地址变更后需重新分发 |
+| 成本 | 一个域名 | 无（Quick Tunnel 无需登录） |
+| 安全边界 | gate 与 DSH 三层校验共同生效 | 仅 gate 生效，详见[安全模型](docs/02-安全模型.md) |
 
-**没域名为什么也能用**：临时隧道给的域名每次都变，没法提前写进 DSH 的 `trustedHosts`，而 DSH 的 `/api` 有一道「Host 必须可信」的门。解法是**让 gate 自己当信任边界**——转发时把 Host 统一改成 `localhost:<dsh端口>`，并剥掉浏览器带来的 `Origin` 和 `sec-fetch-*`。DSH 的三道门因此全过（Host 是 loopback、非 cross-site、无 Origin），于是**同一个 gate 不改一行 DSH 配置就能接任意临时域名**。
+模式 B 的可行性来自一处设计：临时隧道分配的域名每次变更，无法预先写入 DSH 的 `trustedHosts`，因此由 gate 承担信任边界职责——转发时将 `Host` 统一改写为 `localhost:<dsh端口>`，并移除 `Origin` 与 `sec-fetch-*` 请求头。DSH 的三项校验条件因此全部满足，无需修改 DSH 配置即可接受任意临时域名。
 
-实测对照（同一个 gate，用随机假域名 + 跨站 Origin 打 `/api`）：
+对照验证（同一 gate 实例，携带随机域名与跨站 `Origin` 请求 `/api`）：
 
 ```
-不配 --forward-host  →  403   ← DSH 三道门拒了
-配 --forward-host    →  404   ← 门已放行，404 是 DSH 自己的业务响应
+未配置 --forward-host  →  403    DSH 校验拒绝
+已配置 --forward-host  →  404    校验通过，404 为 DSH 业务响应
 ```
 
-向导里选 `[2] 没有域名` 就会自动切到这个模式，`gate.js` 会用 `--forward-host localhost:<端口>` 启动。
+### 使用临时隧道的三项约束
 
-### 用临时隧道的话，三件事必须知道
+**一、域名变更导致设备白名单失效**
 
-**① 换域名 = 白名单重建，不是"稍微麻烦一点"**
+设备白名单依赖 `dsh_device` cookie，而 cookie 按域名隔离。域名变更后浏览器视之为新站点，不携带该 cookie，设备被视为全新设备，需重新验证。Quick Tunnel 每次重启均变更域名，因此每次均需重新登记。
 
-设备白名单靠 `dsh_device` cookie，而 cookie 按域名隔离。临时隧道的域名一变，浏览器就当它是另一个网站，没有那张 cookie → **等于一台全新设备 → 要重新验证**。Quick Tunnel 每次重启都换域名，所以每次都要重新登记。
+**二、ngrok 免费版提供固定域名**
 
-**② ngrok 免费版给 1 个固定域名，用它**
-
-在 ngrok 后台预留一个 `xxx.ngrok-free.app`，配合它启动：
+ngrok 允许预留一个 `xxx.ngrok-free.app` 域名，配合以下命令可保持 cookie 有效：
 
 ```powershell
 ngrok http 3081 --url xxx.ngrok-free.app
 ```
 
-域名固定后 cookie 就保住了，设备白名单不会白建。这是无域名模式下唯一「能用得久」的路子。
+域名固定后白名单可持续生效，是无域名场景下唯一适合长期使用的方案。
 
-**③ ngrok 有拦截页，第一次要手点**
+**三、ngrok 存在浏览器拦截页**
 
-浏览器打开 ngrok 地址会先看到它的警告页，点一次 **Visit Site** 才进 gate；点过之后同一浏览器不再出现（它自己会种 cookie）。
+首次以浏览器访问 ngrok 地址时会出现警告页，需手动点击 **Visit Site** 方可进入；确认后同一浏览器不再出现。`ngrok-skip-browser-warning` 请求头需由客户端发送，浏览器无法代替发送，因此该步骤无法省略。Cloudflare Quick Tunnel 无此机制。
 
-`ngrok-skip-browser-warning` 这个头是给**客户端**发的，浏览器没法替你加，所以躲不掉这一次点击。**Quick Tunnel 没有拦截页**——要「零输入直达」，选 Quick Tunnel 而不是 ngrok。
-
-| | Cloudflare Quick Tunnel | ngrok 免费版 |
+| 项 | Cloudflare Quick Tunnel | ngrok 免费版 |
 |---|---|---|
-| 拦截页 | 无 | 有（首次点一次） |
-| 固定域名 | 无 | 有 1 个保留域名 |
-| 登录 | 不需要 | 要注册 |
-| 适合 | 临时用一次 | 想长期用但没域名 |
+| 拦截页 | 无 | 有，首次需手动确认 |
+| 固定域名 | 无 | 提供一个保留域名 |
+| 注册要求 | 无 | 需要 |
+| 适用场景 | 临时验证 | 无域名但需长期使用 |
 
-## 快速开始
+## 运行日志
 
-前置：Windows、Node.js 18+、能跑 `dsh web`。域名可选——没有就走临时隧道。
-
-```powershell
-git clone https://github.com/<you>/dsh-remote-gate.git
-cd dsh-remote-gate
-# 把 cloudflared.exe 放到 build\cf\
-powershell -ExecutionPolicy Bypass -File tools\install.ps1
-```
-
-向导会问你域名和端口，生成配置与密码（明文只显示一次）。
-
-然后三步（向导不替你做，因为要动你的账号）：
-
-1. **隧道**：参照 `examples/cloudflared-config.yml`，`service` 指向 `http://127.0.0.1:3081`
-2. **DSH 放行**：把 `examples/cordis.patch.yml` 追加到 `%USERPROFILE%\.dsh\profiles\web\cordis.patch.yml`
-3. **启动**：双击 `tools\CF-DSHM.cmd`，窗口里会滚动显示谁在访问
-
-完整步骤见 [docs/01-从零搭起来.md](docs/01-从零搭起来.md)。
-
-## 启动器窗口长这样
+启动器窗口持续输出实时访问日志，格式如下：
 
 ```
   20:53:06  通过 · 临时白名单 · 来自 106.120.86.107 · 通过，有效期 30 分钟 · 华为浏览器 / 鸿蒙
@@ -183,83 +155,79 @@ powershell -ExecutionPolicy Bypass -File tools\install.ps1
 ── 20:55:00  一切正常 · dsh 进程 12345 · 隧道在线 · 这一分钟 68 次请求，5 次被拒 ──
 ```
 
-浏览器后台刷新的请求被折叠（实测 200 行里 199 行是这类），只显示真正值得看的：谁打开首页、谁在试密码、谁被拒。
+浏览器后台轮询请求默认折叠，仅计入每分钟统计；窗口只呈现访问首页、认证尝试与被拒绝的请求。完整原始日志保留在 `gate\gate-access.log` 与 `gate\gate-audit.log`。
 
 ## 安全模型
 
-| 层 | 手段 | 抗什么 |
+| 层 | 机制 | 防护目标 |
 |---|---|---|
-| 1 | 私有域名 | 不知道地址就到不了门口（这是隐蔽不是安全，会泄露） |
-| 2 | 设备 Cookie 白名单 | 伪造 cookie、人肉猜 token |
-| 3 | 密码（scrypt + 双层限速） | 在线爆破 |
-| 4 | 服务端状态 | 客户端改 cookie、改计时器、无视刷新指令 |
+| 1 | 私有域名 | 地址不公开（属隐蔽性措施，非安全边界） |
+| 2 | 设备 Cookie 白名单 | 伪造 cookie、枚举令牌 |
+| 3 | 密码（scrypt）与双层限速 | 在线爆破 |
+| 4 | 服务端状态 | 客户端篡改 cookie 或计时逻辑 |
 
-**已知边界**（诚实写在这，不是 bug）：
+已知边界（属设计取舍，非缺陷）：
 
-- 设备 cookie 被复制到别的浏览器 → 能进。它等价于一把钥匙
-- 物理接触电脑 → 本机入口可进，需要主密码
-- 一条畸形 `Cookie` 头能打崩 gate（未捕获的 `URIError`）→ 服务可用性打击。**本项目不防 DoS**：个人自用，被打死就重启
-- 三个临时密码换 30 分钟，刷新页面时**未发送**的输入会丢（已下达的任务不受影响——它们在 DSH 服务端跑，跟页面连接无关）
+- 设备 cookie 被复制至其他浏览器后可正常使用，其性质等同于物理钥匙。
+- 可直接操作主机并获知主密码时，本机入口可登录。
+- 畸形 `Cookie` 请求头可导致 gate 进程退出。本项目不针对拒绝服务攻击做防护。
+- 临时通行到期后页面重载会丢失未提交的输入；已提交的任务不受影响，其运行于 DSH 服务端，与页面连接无关。
 
-详见 [docs/02-安全模型.md](docs/02-安全模型.md)。
+完整说明参见[安全模型](docs/02-安全模型.md)。
 
-## 为什么不用别的
+## 与其他方案的对比
 
-| 方案 | 死因 |
+| 方案 | 不适用原因 |
 |---|---|
-| Tailscale / ZeroTier | 要国外账号；手机端要装 VPN |
-| ngrok 免费版 | 配额 + 随机域名 + **浏览器拦截页**（首次要点一次，且换域名会丢设备 cookie） |
-| frp 服务商 | 校园网/企业网关按目标 IP 拉黑 |
-| IPv6 直连 + DDNS | 边界设备 DROP 入站；本机自测通、外部全超时 |
-| localtunnel | `loca.lt` 无 AAAA，纯 IPv6 移动网络到不了 |
-| Quick Tunnel | 域名随机，每次重启就变 |
-| **WebAuthn / Passkey** | 华为 ArkWeb 自报 "partial support"，`create()` 必然 `NotAllowedError` 且不弹窗 |
+| Tailscale / ZeroTier | 需要境外账号；移动端需安装 VPN 服务 |
+| ngrok 免费版 | 请求配额、随机域名、浏览器拦截页；域名变更导致设备凭证失效 |
+| frp 服务商 | 部分网络环境按目标 IP 屏蔽入站 |
+| IPv6 直连与 DDNS | 边界设备丢弃入站连接；本机自测通过，外部访问超时 |
+| localtunnel | `loca.lt` 无 AAAA 记录，纯 IPv6 移动网络无法访问 |
+| Quick Tunnel | 域名随机，每次重启变更 |
+| WebAuthn / Passkey | 华为 ArkWeb 自报部分支持，`create()` 必然抛出 `NotAllowedError` |
 
-免费方案里同时满足「无配额 + 固定域名 + 无拦截页 + 不需公网 IP」的，只有 **Named Tunnel + 自有域名**。
+在免费方案中同时满足「无配额、固定域名、无拦截页、无需公网 IP」四项条件的，仅有 Named Tunnel 配合自有域名。
 
-## 目录
+## 目录结构
 
 ```
-gate/gate.js        鉴权门，零依赖，唯一的门
+gate/gate.js        鉴权门，零第三方依赖
 tools/install.ps1   安装向导
 tools/mkpass.js     密码生成（scrypt 哈希，明文不落盘）
-tools/cf-dshm.ps1   启动器（拉起 gate + 隧道，关窗口即清场）
-docs/               部署、安全、踩坑、日常运维
+tools/cf-dshm.ps1   启动器（拉起 gate 与隧道，关闭窗口即清理）
+docs/               部署、安全、已知问题、日常运维
 examples/           隧道配置与 DSH 配置模板
 ```
 
 ## 文档
 
-**第一次用，从第一篇开始：**
+- [五分钟上手](docs/00-五分钟上手.md)：面向首次使用者，仅含操作步骤与预期结果
+- [从零搭起来](docs/01-从零搭起来.md)：完整部署流程，含验证方法与分支场景
+- [安全模型](docs/02-安全模型.md)：四层防线、两种模式的信任边界、验证结论
+- [已知问题](docs/03-已知问题.md)：已知问题与对应处理方式
+- [日常运维](docs/04-日常运维.md)：设备管理、日志查阅、故障排查
 
-- [五分钟上手](docs/00-五分钟上手.md) —— 纯操作，不讲原理，每步都说"做完应该看到什么"
-- [从零搭起来](docs/01-从零搭起来.md) —— 完整部署，含验证方法和常见分支
-- [安全模型](docs/02-安全模型.md) —— 四层防线、两种模式的信任边界、交叉验证结论
-- [踩坑记录](docs/03-踩坑记录.md) —— 十二条，每一条都对应一次真实翻车
-- [日常运维](docs/04-日常运维.md) —— 加设备、看日志、排障表
+## 术语
 
-## 术语速查
-
-看到这些词不用去搜，这里就是这个项目里的意思：
-
-| 词 | 大白话 |
+| 术语 | 含义 |
 |---|---|
-| **dsh web** | DeepSeek Harness 的网页服务，默认只在自己电脑的 `127.0.0.1:3080` 上跑，外面访问不到 |
-| **gate**（`gate.js`） | 本项目的门房。所有外部请求先过它，它决定放不放行 |
-| **隧道**（tunnel） | 让外网能访问你电脑的一条出站通道。不开端口、不需要公网 IP |
-| **Named Tunnel** | Cloudflare 的正式隧道，配自己域名，地址固定。要域名 + 15 分钟配置 |
-| **Quick Tunnel** | Cloudflare 的临时隧道，一条命令起来，**免登录**，但地址每次都变 |
-| **trustedHosts** | DSH 的一张白名单："只认这些域名发来的请求"。配错了 `/api` 全 403 |
-| **punycode**（`xn--` 开头） | 中文域名的编码形式。DSH 的配置里必须写这个，不能写中文 |
-| **authority** | 请求的"身份"，这里是纯主机名（如 `dsh.example.com`），不带 `https://` |
-| **设备 cookie**（`dsh_device`） | 一台设备通过验证后拿到的小票，180 天有效。凭它下次直接进 |
-| **临时通行** | 用三个临时密码换 30 分钟访问权，到点自动作废 |
-| **WebSocket / WS** | 浏览器和服务端保持长连接的方式。DSH 靠它推消息，断开就会显示「重新连接中」 |
+| dsh web | DeepSeek Harness 的 Web 服务，默认监听 `127.0.0.1:3080`，外部不可达 |
+| gate | 本项目的鉴权门（`gate.js`），所有外部请求首先经过此组件 |
+| 隧道 | 使外部网络可访问本机服务的出站通道，不开放入站端口 |
+| Named Tunnel | Cloudflare 的固定隧道，绑定自有域名，地址稳定 |
+| Quick Tunnel | Cloudflare 的临时隧道，单条命令启动，无需登录，地址每次变更 |
+| trustedHosts | DSH 的域名白名单，仅接受名单内域名的 `/api` 请求 |
+| punycode | 非 ASCII 域名的编码形式（`xn--` 前缀），配置文件须使用该形式 |
+| authority | 请求的身份标识，本项目取纯主机名，不含协议与端口 |
+| 设备 cookie | `dsh_device`，设备通过验证后签发的凭证，有效期 180 天 |
+| 临时通行 | 以三个临时密码换取 30 分钟访问权的机制 |
+| WebSocket | 浏览器与服务端的长连接通道，DSH 依赖该通道推送消息 |
 
-## 免责
+## 声明
 
-本项目与 DeepSeek 官方无关，是第三方自托管工具。「DeepSeek Harness」指其命令行与 Web 服务端 `dsh web`。
+本项目为第三方自托管工具，与 DeepSeek 官方无关。「DeepSeek Harness」指其命令行工具及 `dsh web` 服务端。
 
-## License
+## 许可证
 
 MIT

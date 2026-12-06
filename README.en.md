@@ -2,25 +2,25 @@
 
 > Operate a home machine's [DeepSeek Harness](https://github.com/deepseek-ai) from a phone browser — full Web UI, no public IP, no inbound port, no third-party tunnel service that decides when you get in.
 
-This is not another tunnel wrapper. It answers the question that comes *after* the tunnel works: **how do you stop everyone else from coming in too?** One Cloudflare Tunnel plus a zero-dependency auth gate (`gate.js`) puts the whole machine behind a private domain that only your own devices can enter.
+The problem addressed here is not tunnel connectivity but access control once the endpoint is reachable: **how to ensure only authorized devices can enter.** One Cloudflare Tunnel plus a zero-dependency auth gate (`gate.js`) puts the whole machine behind a private domain that only your own devices can enter.
 
 ```
 phone browser
    │  HTTPS, your own domain
    ▼
-Cloudflare edge ──── free plan is enough: no quota, no interstitial page
+Cloudflare edge ──── free plan suffices: no quota, no interstitial page
    │  outbound tunnel (no inbound port, no public IP)
    ▼
 cloudflared
    │  HTTP + WebSocket
    ▼
-gate.js :3081  ← the only door: device whitelist + time-limited guest pass + signed DSH auth
+gate.js :3081  ← sole entry point: device whitelist, time-limited pass, signed DSH authentication
    │  HTTP + WebSocket
    ▼
-127.0.0.1:3080  ←  dsh web (loopback only, not a single line of DSH is patched)
+127.0.0.1:3080  ←  dsh web (loopback only, no DSH source modifications)
 ```
 
-## What the gate does
+## Implementation
 
 - **Device whitelist** — a device that verifies once gets a 180-day cookie, then opens the domain with zero input forever
 - **Time-limited guest pass** — three temporary passwords buy 30 minutes; when it expires the browser returns to the login door by itself
@@ -47,11 +47,11 @@ Then three steps it deliberately won't do for you (they touch your accounts):
 2. **DSH** — append `examples/cordis.patch.yml` to `%USERPROFILE%\.dsh\profiles\web\cordis.patch.yml`
 3. **Run** — double-click `tools\CF-DSHM.cmd`; the window streams live access logs
 
-Full walkthrough: [docs/01-从零搭起来.md](docs/01-从零搭起来.md) (Chinese).
+Full walkthrough: [docs/01-从零搭起来.md](docs/01-从零搭起来.md). Documentation is written in Chinese.
 
-## Why not the usual suspects
+## Comparison with alternatives
 
-| Option | Why it fails |
+| Option | Reason for exclusion |
 |---|---|
 | Tailscale / ZeroTier | Needs a foreign account; phone needs a VPN service |
 | ngrok free | Quota + random domain + browser interstitial |
