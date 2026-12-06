@@ -4,6 +4,21 @@
 
 本项目解决的并非隧道连通性问题，而是隧道连通之后的访问控制问题：外部地址一旦可达，如何确保仅授权设备能够进入。实现方式为 Cloudflare 隧道前置一道零依赖鉴权门（`gate.js`），将 DSH 完整服务收敛到单一受控入口之后。
 
+## 效果
+
+移动端为完整 Web 界面，非简化版：
+
+<p align="center">
+  <img src="docs/images/mobile-ui.jpg" width="300" alt="移动端 DSH 完整界面">
+</p>
+
+启动器窗口实时输出访问日志，含每次认证尝试与拒绝原因：
+
+<p align="center">
+  <img src="docs/images/launcher-window.png" width="780" alt="启动器窗口实时日志">
+</p>
+
+
 ```
 移动设备浏览器
    │  HTTPS + 自有域名
@@ -78,6 +93,25 @@ powershell -ExecutionPolicy Bypass -File tools\install.ps1
 在移动设备上打开入口地址，应显示「此网页为私人 DSH 服务端」及「临时白名单入口」按钮。输入三个临时密码后进入 DSH 主界面。
 
 若未能进入，参见[排障表](docs/04-日常运维.md#排障表)，或查看启动器窗口中的实时日志。
+
+## 常见错误速查
+
+部署过程中最常遇到的报错及对应处理。错误信息按原文检索即可定位。
+
+| 错误信息 / 现象 | 成因 | 处理 |
+|---|---|---|
+| `dsh web authentication required` | gate 代签的 cookie 未被 DSH 接受，通常是 authority 与 DSH 期望值不一致 | 代签时 authority 取纯主机名，见[安全模型](docs/02-安全模型.md) |
+| 页面空白，控制台 `/api` 全部返回 403 | 域名未写入 DSH 的 `trustedHosts` | 在 `cordis.patch.yml` 中追加 connection 配置，见[部署文档](docs/01-从零搭起来.md) |
+| 界面持续显示「重新连接中」 | WebSocket 未被代理，前端无法建立长连接 | 确认 `gate.js` 的 `server.on('upgrade')` 存在且生效 |
+| `502 Bad Gateway` | cloudflared 的 `service` 填写为 `localhost`，解析到 IPv6；或后端未启动 | 改为 `http://127.0.0.1:3081`，并确认 3080 处于监听状态 |
+| `Register tunnel error from server side: context deadline exceeded` | QUIC 控制流被网络干扰，Precheck 显示通过也可能失败 | 配置 `protocol: http2` |
+| `AbortSignal.any is not a function` | 部分系统 WebView 版本过旧，缺少该 API | 注入 polyfill，或在支持的环境中使用 |
+| 访问 ngrok 地址先出现警告页 | ngrok 免费版的浏览器拦截机制 | 点击 **Visit Site** 一次，同一浏览器后续不再出现 |
+| cookie 无法保存，每次访问都要重新验证 | `Max-Age` 设置过长，被浏览器丢弃 | 将设备 cookie 有效期降至 180 天以内 |
+| `/api` 返回 403 但页面可以打开 | 域名白名单未生效，或 gate 模式与上游类型不匹配 | 检查启动器窗口第 4 行输出的「模式」是否与实际部署一致 |
+| 自即时通讯软件点击链接首次打开需重新验证 | `dsh_device` 为 `SameSite=Strict`，跨站导航不携带 | 刷新一次即可，此时导航来源已变为本站 |
+| 模式 B 下临时域名变更后需重新登记 | cookie 按域名隔离，新域名被视为全新设备 | 属预期行为；改用 ngrok 保留域名可避免 |
+| 端口已被占用 | 已存在同类进程 | 启动器会复用已在监听的服务，不会重复启动 |
 
 ## 设计取舍
 
@@ -207,6 +241,7 @@ examples/           隧道配置与 DSH 配置模板
 - [安全模型](docs/02-安全模型.md)：四层防线、两种模式的信任边界、验证结论
 - [已知问题](docs/03-已知问题.md)：已知问题与对应处理方式
 - [日常运维](docs/04-日常运维.md)：设备管理、日志查阅、故障排查
+- [对外发布稿](docs/articles/对外发布稿.md)：技术社区发布用的完整文章与各平台适配建议
 
 ## 术语
 
