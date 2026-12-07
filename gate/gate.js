@@ -84,6 +84,10 @@ const C_TEMP    = 'dsh_temp';
 // 铁律：日志里绝不出现密码明文、cookie 值、绑定令牌。只记"有没有、对不对、第几次"。
 const ACCESS_LOG = path.join(__dirname, 'gate-access.log');
 const AUDIT_LOG  = path.join(__dirname, 'gate-audit.log');
+// 临时密码录入原文单独成文，**加密存储**：文件含提交内容，其中可能有部分真实密码。
+// 密钥独立存放在 gate-attempt.key（0o600），与日志分离；用 node gate.js --decrypt-attempts 查看。
+const TEMP_ATTEMPT_LOG = path.join(__dirname, 'gate-temp-attempts.log');
+const TEMP_ATTEMPT_KEY = path.join(__dirname, 'gate-attempt.key');
 
 function stamp() { return new Date().toISOString(); }
 function writeLog(file, line) {
@@ -106,6 +110,78 @@ function rotateLog(file, maxBytes) {
     try { fs.unlinkSync(bak); } catch { }
     fs.renameSync(file, bak);
   } catch { }
+}
+
+// ── 临时密码录入记录（加密）────────────────────────────────────
+// 目的：事后判断攻击者对该组密码掌握到什么程度。
+// 记录提交原文并逐项标注是否命中真实记录 —— 提交内容可能包含部分真实密码，
+// 只看原文无法分辨，必须带命中标记。
+//
+// 存储方式：AES-256-GCM 逐行加密，密钥独立存于 gate-attempt.key。
+// 日志与密钥分离，单独拿走日志文件无法还原内容。
+// 查看方式：node gate.js --decrypt-attempts
+let _attemptKey = null;
+function attemptKey() {
+  if (_attemptKey) return _attemptKey;
+  try {
+    const k = fs.readFileSync(TEMP_ATTEMPT_KEY);
+    if (k.length === 32) { _attemptKey = k; return _attemptKey; }
+  } catch { }
+  const k = crypto.randomBytes(32);
+  try { fs.writeFileSync(TEMP_ATTEMPT_KEY, k, { mode: 0o600 }); } catch { }
+  _attemptKey = k;
+  return _attemptKey;
+}
+// iv(12) | tag(16) | ciphertext → base64，一行一条
+function sealAttempt(text) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', attemptKey(), iv);
+  const ct = Buffer.concat([c.update(text, 'utf8'), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), ct]).toString('base64');
+}
+function openAttempt(b64) {
+  const b = Buffer.from(b64, 'base64');
+  if (b.length < 29) throw new Error('too short');
+  const iv = b.subarray(0, 12), tag = b.subarray(12, 28), ct = b.subarray(28);
+  const d = crypto.createDecipheriv('aes-256-gcm', attemptKey(), iv);
+  d.setAuthTag(tag);
+  return Buffer.concat([d.update(ct), d.final()]).toString('utf8');
+}
+
+let _attemptHeaderDone = false;
+function ensureAttemptHeader() {
+  if (_attemptHeaderDone) return;
+  _attemptHeaderDone = true;
+  try {
+    if (!fs.existsSync(TEMP_ATTEMPT_LOG) || fs.statSync(TEMP_ATTEMPT_LOG).size === 0) {
+      fs.writeFileSync(TEMP_ATTEMPT_LOG,
+        '# 临时密码录入记录（AES-256-GCM 加密，每行一条）\n' +
+        '# 包含提交原文，其中可能含真实密码。查看：node gate.js --decrypt-attempts\n' +
+        '# 密钥在 gate-attempt.key；该文件丢失则历史记录无法还原。\n',
+        { mode: 0o600 });
+    }
+  } catch { }
+}
+// 只要有任意一项不正确就记全部三项（含命中的真密码），并标注命中情况
+function logTempAttempt(ip, req, verdict, inputs, failCount) {
+  ensureAttemptHeader();
+  const matched = verdict.hits.filter((h) => h >= 0).length;
+  const slots = verdict.hits.map((h) => (h < 0 ? '-' : '#' + h)).join(',');
+  const ua = String((req && req.headers['user-agent']) || '').slice(0, 90);
+  const level = matched > 0 ? 'TEMP_PARTIAL_HIT' : 'TEMP_FAIL';
+  const out = [
+    stamp() + ' ' + level +
+    ' ip=' + ip +
+    ' matched=' + matched + '/3 slots=[' + slots + ']' +
+    ' fail=' + failCount +
+    ' ua="' + ua + '"',
+  ];
+  for (let i = 0; i < inputs.length; i++) {
+    const tag = verdict.hits[i] >= 0 ? ('命中记录#' + verdict.hits[i]) : '未命中';
+    out.push('    p' + (i + 1) + ' = ' + JSON.stringify(inputs[i]) + '   [' + tag + ']');
+  }
+  writeLog(TEMP_ATTEMPT_LOG, sealAttempt(out.join('\n')));
+  return matched;
 }
 // 给所有 console.log 补时间戳（启动器把 stdout 重定向到 gate\gate.log）
 (function stampConsole() {
@@ -221,22 +297,40 @@ function saveTempPasswords(list) {
 }
 
 // 三个密码，顺序无关：输入的三个值必须各自匹配三条记录中的不同一条
+// 三项比对：**不做短路**。无论前面几项是否命中，9 次 scrypt 全部执行完毕，
+// 使响应时间与「猜中了几项」无关。否则响应时间会成为侧信道：
+// 第一个输入就错时只跑 3 次 scrypt（约 90ms），第一个对、第二个错要跑 6 次（180ms），
+// 全对跑 9 次（270ms）——攻击者可用计时把联合猜测拆成三次独立猜测。
+//
+// 返回值：
+//   ok    三项各命中一条不同记录
+//   hits  每个输入命中的记录序号（未命中为 -1），供审计记录"掌握程度"
+//   blank 空输入个数
+//   fp    整组输入的不可逆指纹，用于识别重复提交
 function verifyTempTriple(inputs) {
   const creds = loadTempPasswords();
-  if (creds.length !== 3) return false;
   const list = (inputs || []).map((x) => String(x || ''));
-  if (list.length !== 3 || list.some((x) => !x)) return false;
-  const used = new Set();
-  for (const inp of list) {
-    let hit = -1;
-    for (let i = 0; i < creds.length; i++) {
-      if (used.has(i)) continue;
-      if (verifyHash(inp, creds[i])) { hit = i; break; }
-    }
-    if (hit < 0) return false;
-    used.add(hit);
+  if (creds.length !== 3 || list.length !== 3) {
+    return { ok: false, hits: [], blank: 0, fp: '' };
   }
-  return used.size === 3;
+  const blank = list.filter((x) => !x).length;
+  const fp = crypto.createHash('sha256').update(list.join('\u0000')).digest('hex').slice(0, 12);
+  // 空输入不构成密码猜测，直接返回（日志另行记录 blank 数）
+  if (blank > 0) return { ok: false, hits: list.map(() => -1), blank, fp };
+
+  // 3×3 全量比对：九次 scrypt 一个不少
+  const matrix = list.map((inp) => creds.map((c) => verifyHash(inp, c)));
+
+  // 贪心分配：每个输入占用一条尚未被占用的记录
+  const used = new Set();
+  const hits = list.map(() => -1);
+  for (let i = 0; i < matrix.length; i++) {
+    for (let j = 0; j < creds.length; j++) {
+      if (used.has(j)) continue;
+      if (matrix[i][j]) { hits[i] = j; used.add(j); break; }
+    }
+  }
+  return { ok: used.size === 3, hits, blank: 0, fp };
 }
 
 function issueTempToken() {
@@ -750,12 +844,19 @@ const server = http.createServer(async (req, res) => {
       auditEvent('temp', false, ip, req, 'reason=no-temp-passwords');
       return sendPage(res, 503, { mode: 'blocked', message: '本机尚未设置三个临时密码' });
     }
-    if (!verifyTempTriple(inputs)) {
+    const verdict = verifyTempTriple(inputs);
+    if (!verdict.ok) {
       f2.count++; failures.set(ip, f2); noteFail();
       const blanks = inputs.filter((x) => !x).length;
+      // 原文单独记入 gate-temp-attempts.log（加密），并标注哪几项是真密码
+      const matched = logTempAttempt(ip, req, verdict, inputs, f2.count);
+      if (matched > 0) {
+        // 有项命中 → 攻击者已掌握部分真实密码，属高危事件，主日志显著提示
+        console.log('[gate] *** 警告：临时密码已被命中 ' + matched + '/3 项，来源 ' + ip + ' ***');
+      }
       console.log('[gate] 临时通行失败 from ' + ip + ' (第 ' + f2.count + ' 次)');
       auditEvent('temp', false, ip, req,
-        'fail=' + f2.count + '/' + FAIL_LIMIT + ' blanks=' + blanks + '/3');
+        'fail=' + f2.count + '/' + FAIL_LIMIT + ' blanks=' + blanks + '/3 match=' + matched + '/3');
       return sendPage(res, 401, { mode: 'blocked', message: '密码不正确' });
     }
     failures.delete(ip);
@@ -983,6 +1084,30 @@ if (process.argv.includes('--set-temp-passwords')) {
   saveDevices([]);
   console.log('白名单已清空（下次访问会进入登记引导）');
   process.exit(0);
+} else if (process.argv.includes('--decrypt-attempts')) {
+  // 解密查看临时密码录入记录。密钥取自 gate-attempt.key，仅本机可读。
+  if (!fs.existsSync(TEMP_ATTEMPT_LOG)) {
+    console.log('尚无记录文件：' + TEMP_ATTEMPT_LOG);
+    process.exit(0);
+  }
+  if (!fs.existsSync(TEMP_ATTEMPT_KEY)) {
+    console.error('找不到密钥 ' + TEMP_ATTEMPT_KEY + '，无法解密历史记录。');
+    process.exit(1);
+  }
+  // 直接写 stdout：本命令输出是给人读的多行文本，不需要时间戳前缀
+  const w = (s) => process.stdout.write(s + '\n');
+  const raw = fs.readFileSync(TEMP_ATTEMPT_LOG, 'utf8').split(/\r?\n/);
+  let okCount = 0, failCount = 0;
+  for (const ln of raw) {
+    const t = ln.trim();
+    if (!t) continue;
+    if (t.startsWith('#')) { w(t); continue; }
+    try { w(openAttempt(t)); okCount++; }
+    catch { w('[解密失败，可能密钥已更换] ' + t.slice(0, 16) + '…'); failCount++; }
+  }
+  w('');
+  w('解密 ' + okCount + ' 条' + (failCount ? '，失败 ' + failCount + ' 条' : ''));
+  process.exit(0);
 } else {
   const cred = readCred();
   const list = loadDevices();
@@ -1001,5 +1126,7 @@ if (process.argv.includes('--set-temp-passwords')) {
     if (list.length === 0) console.log('            （白名单为空：下次任何设备访问都会进入登记引导）');
     console.log('  访问日志: ' + ACCESS_LOG);
     console.log('  认证审计: ' + AUDIT_LOG);
+    console.log('  录入原文: ' + TEMP_ATTEMPT_LOG + '  (AES-256-GCM 加密，查看用 --decrypt-attempts)');
+    console.log('  录入密钥: ' + TEMP_ATTEMPT_KEY + '  (0o600，丢失则历史记录不可还原)');
   });
 }

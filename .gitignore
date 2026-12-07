@@ -9,6 +9,8 @@ gate/gate.log
 gate/gate.err
 gate/gate-access.log.1
 gate/gate-audit.log.1
+gate/gate-temp-attempts.log
+gate/gate-attempt.key
 gate/.cf-token
 logs/
 build/
