@@ -158,6 +158,21 @@ $ownDshPid = 0
 
 # ── 1 DSH ──────────────────────────────────────────────────────
 Title '1/4 DSH'
+
+# 检测其它正在启动 dsh 的进程。
+# 用途：端口尚未监听时，区分「没人管」与「别的启动器正在启动」——后者不能抢占，
+# 否则两个启动器会同时拉起 dsh web，在同一个端口上产生冲突。
+# 用户自有的启动脚本（如 DSH.lnk 指向的 .cmd）最终也会执行 `dsh web`，因此以命令行为准。
+function Get-DshLauncherProcesses {
+    Get-CimInstance Win32_Process -Filter "Name='cmd.exe' or Name='node.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $cl = $_.CommandLine
+            if (-not $cl) { return $false }
+            if ($cl -match 'cf-dshm') { return $false }
+            ($cl -match 'dsh(\.cmd)?\s+web') -or ($cl -match 'dsh[^\\/]*\.cmd')
+        } | Select-Object ProcessId, Name, CommandLine
+}
+
 $listen = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
 $loopback = $listen | Where-Object { $_.LocalAddress -eq '127.0.0.1' }
 
@@ -172,7 +187,32 @@ if ($loopback) {
     Write-Host ("  已在运行 (PID {0})，复用；不装进作业，关窗口不会影响它" -f $owner0) -ForegroundColor Green
     LogOk ('dsh 复用已有进程 PID=' + $owner0)
 } else {
-    Write-Host '  3080 空闲 → 本脚本拉起 dsh web (127.0.0.1)' -ForegroundColor DarkGray
+    # 端口空闲，但可能其它启动器正在启动中（进程已起、端口未绑）。
+    # 此时拉起会与其争抢端口，因此先等待，不抢先。
+    $owner0 = 0
+    $launchers = @(Get-DshLauncherProcesses)
+    if ($launchers.Count -gt 0) {
+        Write-Host ("  端口 {0} 尚未监听，但检测到 {1} 个 dsh 相关进程，判定为正在启动" -f $Port, $launchers.Count) -ForegroundColor Yellow
+        foreach ($lx in $launchers) { Write-Host ("    · {0} (PID {1})" -f $lx.Name, $lx.ProcessId) -ForegroundColor DarkGray }
+        LogWarn ('检测到其它 dsh 进程 ' + (($launchers | ForEach-Object { $_.ProcessId }) -join ',') + '，等待其完成，不重复拉起')
+        Write-Host '  等待其启动完成（最多 30 秒）…' -ForegroundColor DarkGray
+        for ($i = 0; $i -lt 50; $i++) {
+            Start-Sleep -Milliseconds 600
+            $l = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -eq '127.0.0.1' }
+            if ($l) { $owner0 = ($l | Select-Object -First 1).OwningProcess; break }
+        }
+        if ($owner0) {
+            Write-Host ("  已由其它启动器拉起 (PID {0})，复用；不装进作业" -f $owner0) -ForegroundColor Green
+            LogOk ('dsh 由其它启动器启动完成，复用 PID=' + $owner0)
+        } else {
+            Write-Host '  [停] 等待超时，dsh 仍未监听端口' -ForegroundColor Red
+            Write-Host '       已检测到其它 dsh 进程，未重复拉起，避免端口争抢。' -ForegroundColor Yellow
+            Write-Host '       处理：确认那个启动器是否报错；关闭它之后再运行本脚本。' -ForegroundColor Yellow
+            LogErr '检测到其它 dsh 进程但等待超时，未重复拉起以避免端口争抢'
+            exit 4
+        }
+    } else {
+    Write-Host '  端口空闲 → 本脚本拉起 dsh web (127.0.0.1)' -ForegroundColor DarkGray
     LogInfo 'dsh 端口空闲，本脚本拉起 dsh web'
     if (Test-Path $webLog) { Move-Item $webLog "$webLog.prev" -Force -ErrorAction SilentlyContinue }
     $p = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', "dsh web --no-open > `"$webLog`" 2>&1" -WindowStyle Hidden -PassThru
@@ -199,6 +239,7 @@ if ($loopback) {
         Get-Content $webLog -Tail 12 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    $_" }
         exit 1
     }
+    }   # 结束「无其它 dsh 进程 → 自己拉起」分支
 }
 
 # ── 2 鉴权门 ──────────────────────────────────────────────────
