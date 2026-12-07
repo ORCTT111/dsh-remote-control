@@ -156,32 +156,23 @@ function ensureAttemptHeader() {
     if (!fs.existsSync(TEMP_ATTEMPT_LOG) || fs.statSync(TEMP_ATTEMPT_LOG).size === 0) {
       fs.writeFileSync(TEMP_ATTEMPT_LOG,
         '# 临时密码录入记录（AES-256-GCM 加密，每行一条）\n' +
-        '# 包含提交原文，其中可能含真实密码。查看：node gate.js --decrypt-attempts\n' +
+        '# 记录每次失败的三项提交原文，可能包含真实密码。查看：node gate.js --decrypt-attempts\n' +
         '# 密钥在 gate-attempt.key；该文件丢失则历史记录无法还原。\n',
         { mode: 0o600 });
     }
   } catch { }
 }
 // 只要有任意一项不正确就记全部三项（含命中的真密码），并标注命中情况
-function logTempAttempt(ip, req, verdict, inputs, failCount) {
+function logTempAttempt(ip, req, inputs, failCount) {
   ensureAttemptHeader();
-  const matched = verdict.hits.filter((h) => h >= 0).length;
-  const slots = verdict.hits.map((h) => (h < 0 ? '-' : '#' + h)).join(',');
   const ua = String((req && req.headers['user-agent']) || '').slice(0, 90);
-  const level = matched > 0 ? 'TEMP_PARTIAL_HIT' : 'TEMP_FAIL';
   const out = [
-    stamp() + ' ' + level +
-    ' ip=' + ip +
-    ' matched=' + matched + '/3 slots=[' + slots + ']' +
-    ' fail=' + failCount +
-    ' ua="' + ua + '"',
+    stamp() + ' TEMP_FAIL ip=' + ip + ' fail=' + failCount + ' ua="' + ua + '"',
   ];
   for (let i = 0; i < inputs.length; i++) {
-    const tag = verdict.hits[i] >= 0 ? ('命中记录#' + verdict.hits[i]) : '未命中';
-    out.push('    p' + (i + 1) + ' = ' + JSON.stringify(inputs[i]) + '   [' + tag + ']');
+    out.push('    p' + (i + 1) + ' = ' + JSON.stringify(inputs[i]));
   }
   writeLog(TEMP_ATTEMPT_LOG, sealAttempt(out.join('\n')));
-  return matched;
 }
 // 给所有 console.log 补时间戳（启动器把 stdout 重定向到 gate\gate.log）
 (function stampConsole() {
@@ -302,35 +293,26 @@ function saveTempPasswords(list) {
 // 第一个输入就错时只跑 3 次 scrypt（约 90ms），第一个对、第二个错要跑 6 次（180ms），
 // 全对跑 9 次（270ms）——攻击者可用计时把联合猜测拆成三次独立猜测。
 //
-// 返回值：
-//   ok    三项各命中一条不同记录
-//   hits  每个输入命中的记录序号（未命中为 -1），供审计记录"掌握程度"
-//   blank 空输入个数
-//   fp    整组输入的不可逆指纹，用于识别重复提交
+// 只返回成功与否。命中细节不外传、不写日志 —— 由人自行比对，避免日志成为
+// 「哪个是真密码」的判定依据。
 function verifyTempTriple(inputs) {
   const creds = loadTempPasswords();
   const list = (inputs || []).map((x) => String(x || ''));
-  if (creds.length !== 3 || list.length !== 3) {
-    return { ok: false, hits: [], blank: 0, fp: '' };
-  }
-  const blank = list.filter((x) => !x).length;
-  const fp = crypto.createHash('sha256').update(list.join('\u0000')).digest('hex').slice(0, 12);
-  // 空输入不构成密码猜测，直接返回（日志另行记录 blank 数）
-  if (blank > 0) return { ok: false, hits: list.map(() => -1), blank, fp };
+  if (creds.length !== 3 || list.length !== 3) return false;
+  if (list.some((x) => !x)) return false;
 
   // 3×3 全量比对：九次 scrypt 一个不少
   const matrix = list.map((inp) => creds.map((c) => verifyHash(inp, c)));
 
   // 贪心分配：每个输入占用一条尚未被占用的记录
   const used = new Set();
-  const hits = list.map(() => -1);
   for (let i = 0; i < matrix.length; i++) {
     for (let j = 0; j < creds.length; j++) {
       if (used.has(j)) continue;
-      if (matrix[i][j]) { hits[i] = j; used.add(j); break; }
+      if (matrix[i][j]) { used.add(j); break; }
     }
   }
-  return { ok: used.size === 3, hits, blank: 0, fp };
+  return used.size === 3;
 }
 
 function issueTempToken() {
@@ -844,19 +826,14 @@ const server = http.createServer(async (req, res) => {
       auditEvent('temp', false, ip, req, 'reason=no-temp-passwords');
       return sendPage(res, 503, { mode: 'blocked', message: '本机尚未设置三个临时密码' });
     }
-    const verdict = verifyTempTriple(inputs);
-    if (!verdict.ok) {
+    if (!verifyTempTriple(inputs)) {
       f2.count++; failures.set(ip, f2); noteFail();
       const blanks = inputs.filter((x) => !x).length;
-      // 原文单独记入 gate-temp-attempts.log（加密），并标注哪几项是真密码
-      const matched = logTempAttempt(ip, req, verdict, inputs, f2.count);
-      if (matched > 0) {
-        // 有项命中 → 攻击者已掌握部分真实密码，属高危事件，主日志显著提示
-        console.log('[gate] *** 警告：临时密码已被命中 ' + matched + '/3 项，来源 ' + ip + ' ***');
-      }
+      // 原文单独记入 gate-temp-attempts.log（加密），不含任何判定结果
+      logTempAttempt(ip, req, inputs, f2.count);
       console.log('[gate] 临时通行失败 from ' + ip + ' (第 ' + f2.count + ' 次)');
       auditEvent('temp', false, ip, req,
-        'fail=' + f2.count + '/' + FAIL_LIMIT + ' blanks=' + blanks + '/3 match=' + matched + '/3');
+        'fail=' + f2.count + '/' + FAIL_LIMIT + ' blanks=' + blanks + '/3');
       return sendPage(res, 401, { mode: 'blocked', message: '密码不正确' });
     }
     failures.delete(ip);
