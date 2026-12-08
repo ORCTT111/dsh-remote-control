@@ -625,8 +625,58 @@ function sendPage(res, status, opts, extra) {
 }
 
 // ── 转发 ──────────────────────────────────────────────────────────────
+// ── prompt 正文抓取 ────────────────────────────────────────────
+// 只针对进入 DSH 的「用户指令」类请求，抓一份摘要挂到 req.__prompt 上，
+// 由访问日志在 finish 时带出。不缓冲超过 8KB，不影响转发路径。
+const PROMPT_RE = /\/api\/[^?]*\/(prompt|steer|message)/i;
+function simplifyPrompt(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  let text = s;
+  try {
+    const j = JSON.parse(s);
+    const keys = ['prompt', 'message', 'text', 'content', 'input', 'query'];
+    const find = (o, depth) => {
+      if (depth > 3 || !o || typeof o !== 'object') return null;
+      for (const k of keys) {
+        if (typeof o[k] === 'string' && o[k].trim()) return o[k];
+      }
+      for (const k of Object.keys(o)) {
+        const r = find(o[k], depth + 1);
+        if (r) return r;
+      }
+      return null;
+    };
+    const got = find(j, 0);
+    if (got) text = got;
+  } catch { /* 非 JSON，按原文处理 */ }
+  // 压成单行并截断，避免破坏日志一行的结构
+  const one = text.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  return one.length > 200 ? one.slice(0, 199) + '…' : one;
+}
+function maybeCapturePrompt(req) {
+  try {
+    if (req.method !== 'POST') return;
+    if (!PROMPT_RE.test(req.url || '')) return;
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      if (size >= 8192) return;
+      chunks.push(c);
+      size += c.length;
+    });
+    req.on('end', () => {
+      try { req.__prompt = simplifyPrompt(Buffer.concat(chunks).toString('utf8')); } catch { }
+    });
+  } catch { }
+}
+
 function proxyHttp(req, res, extra, extraResHeaders) {
   const headers = Object.assign({}, req.headers, extra || {});
+  // 进入 DSH 的 prompt / steer / message 类请求，抓一份正文摘要供审计与窗口显示。
+  // 只旁路监听 data（pipe 仍照常把数据送给上游），最多缓冲 8KB。
+  maybeCapturePrompt(req);
   if (headers.cookie) {
     const kept = headers.cookie.split(';')
       .filter((c) => { const n = c.trim();
@@ -723,6 +773,7 @@ const server = http.createServer(async (req, res) => {
     writeLog(ACCESS_LOG,
       stamp() + ' ' + ip + ' ' + req.method + ' ' + String(req.url || '').slice(0, 150) +
       ' -> ' + res.statusCode + ' ' + (Date.now() - t0) + 'ms | ' + aclTag +
+      (req.__prompt ? ' | prompt="' + req.__prompt + '"' : '') +
       (req.headers.referer ? ' | ref="' + String(req.headers.referer).slice(0, 70) + '"' : '') +
       ' | ua="' + uaShort + '"');
   });

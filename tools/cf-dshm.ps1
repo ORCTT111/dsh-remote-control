@@ -541,6 +541,38 @@ function Get-VerdictCN([int]$code) {
     if ($code -eq 303)  { return '重定向' }
     return '放行'
 }
+function Parse-AccessLine([string]$line) {
+    $m = [regex]::Match($line, '^(\S+) (\S+) (\S+) (\S+) -> (\d+) (\d+)ms \| (.*)$')
+    if (-not $m.Success) { return $null }
+    [pscustomobject]@{
+        Time   = Get-Clock $m.Groups[1].Value
+        Ip     = $m.Groups[2].Value
+        Method = $m.Groups[3].Value
+        Path   = $m.Groups[4].Value
+        Code   = [int]$m.Groups[5].Value
+        Ms     = $m.Groups[6].Value
+        Acl    = ($m.Groups[7].Value -split ' \| ')[0]
+        Ua     = [regex]::Match($line, 'ua="([^"]*)"').Groups[1].Value
+        Prompt = [regex]::Match($line, '\| prompt="([^"]*)"').Groups[1].Value
+    }
+}
+
+function Format-AccessLine([string]$line) {
+    $m = [regex]::Match($line, '^(\S+) (\S+) (\S+) (\S+) -> (\d+) (\d+)ms \| (.*)$')
+    if (-not $m.Success) { return $null }
+    $t     = Get-Clock $m.Groups[1].Value
+    $ip    = $m.Groups[2].Value
+    $meth  = $m.Groups[3].Value
+    $path  = $m.Groups[4].Value
+    $code  = [int]$m.Groups[5].Value
+    $ms    = $m.Groups[6].Value
+    $acl   = ($m.Groups[7].Value -split ' \| ')[0]
+    $ua    = [regex]::Match($line, 'ua="([^"]*)"').Groups[1].Value
+    $act   = Get-ShortPath (Get-PathCN $path)
+    # 版面：时间 · 是否放行 · 指令（方法 + 路径）· 来源与身份
+    return ('{0}  {1,-6} {2,-5} {3,-30} {4} · {5} · {6} · {7}ms' -f
+        $t, (Get-VerdictCN $code), $meth, $act, (Get-IPCN $ip), (Get-IdentityCN $acl), (Get-ClientCN $ua), $ms)
+}
 function Format-AccessLine([string]$line) {
     $m = [regex]::Match($line, '^(\S+) (\S+) (\S+) (\S+) -> (\d+) (\d+)ms \| (.*)$')
     if (-not $m.Success) { return $null }
@@ -628,11 +660,50 @@ try {
         foreach ($l in (Read-NewLines $accFile ([ref]$accPos))) {
             $statTotal++
             if ($l -match ' -> (4\d\d|5\d\d) ') { $statDenied++ }
-            if (Test-WorthShowing $l) {
-                $col = if ($l -match ' -> (4\d\d|5\d\d) ') { 'DarkYellow' } else { 'Gray' }
-                $pretty = Format-AccessLine $l
-                Write-Host ('  ' + $(if ($pretty) { $pretty } else { $l })) -ForegroundColor $col
+            if (-not (Test-WorthShowing $l)) { continue }
+            $x = Parse-AccessLine $l
+            if (-not $x) { Write-Host ('  ' + $l) -ForegroundColor Gray; continue }
+            if ($x.Prompt) { $promptLines += $x; continue }
+            $verdict = Get-VerdictCN $x.Code
+            $key = $x.Ip + '|' + $verdict
+            if (-not $agg.ContainsKey($key)) {
+                $agg[$key] = [pscustomobject]@{
+                    First = $x
+                    Count = 0
+                    Paths = New-Object System.Collections.ArrayList
+                }
             }
+            $agg[$key].Count++
+            $pc = Get-PathCN $x.Path
+            if (-not $agg[$key].Paths.Contains($pc) -and $agg[$key].Paths.Count -lt 3) {
+                $null = $agg[$key].Paths.Add($pc)
+            }
+        }
+        # 输出：单条照常，多条合并成一行
+        foreach ($key in $agg.Keys) {
+            $a = $agg[$key]; $x = $a.First
+            $verdict = Get-VerdictCN $x.Code
+            $col = if ($x.Code -ge 400) { 'DarkYellow' } else { 'Gray' }
+            if ($a.Count -eq 1) {
+                Write-Host ('  {0}  {1,-6} {2,-5} {3,-30} {4} · {5} · {6} · {7}ms' -f
+                    $x.Time, $verdict, $x.Method, (Get-ShortPath (Get-PathCN $x.Path)),
+                    (Get-IPCN $x.Ip), (Get-IdentityCN $x.Acl), (Get-ClientCN $x.Ua), $x.Ms) -ForegroundColor $col
+            } else {
+                $summary = ($a.Paths -join ', ')
+                if ($summary.Length -gt 30) { $summary = $summary.Substring(0, 29) + '…' }
+                Write-Host ('  {0}  {1,-6} ×{2,-2} {3,-30} {4} · {5} · {6}' -f
+                    $x.Time, $verdict, $a.Count, $summary,
+                    (Get-IPCN $x.Ip), (Get-IdentityCN $x.Acl), (Get-ClientCN $x.Ua)) -ForegroundColor $col
+            }
+        }
+        # 带 prompt 的请求单独成行，正文另起一行缩进显示
+        foreach ($x in $promptLines) {
+            $verdict = Get-VerdictCN $x.Code
+            $col = if ($x.Code -ge 400) { 'DarkYellow' } else { 'DarkGreen' }
+            Write-Host ('  {0}  {1,-6} {2,-5} {3,-30} {4} · {5} · {6} · {7}ms' -f
+                $x.Time, $verdict, $x.Method, (Get-ShortPath (Get-PathCN $x.Path)),
+                (Get-IPCN $x.Ip), (Get-IdentityCN $x.Acl), (Get-ClientCN $x.Ua), $x.Ms) -ForegroundColor $col
+            Write-Host ('            → "' + (Get-Trunc $x.Prompt 120) + '"') -ForegroundColor White
         }
         foreach ($l in (Read-NewLines $audFile ([ref]$audPos))) {
             $col = 'White'
