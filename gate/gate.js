@@ -636,7 +636,8 @@ function simplifyPrompt(raw) {
   let text = null;
   try {
     const j = JSON.parse(s);
-    // ACP 的 PromptRequest.prompt 是 ContentBlock[]：正文在 type=text 的块里
+    // 正文在 ContentBlock[] 里：ACP 规范用 prompt，DSH Web 端发的是 content，
+    // 两个都要认；块内正文在 type=text 的 text 字段。
     const pickBlocks = (arr) => {
       if (!Array.isArray(arr)) return null;
       const out = [];
@@ -649,12 +650,14 @@ function simplifyPrompt(raw) {
       }
       return out.length ? out.join(' ') : null;
     };
-    // 在任意深度上找 prompt 数组（实际位置：payload.args.request.prompt）
+    const ARRAY_KEYS = ['prompt', 'content'];
     const walk = (o, d) => {
       if (d > 8 || !o || typeof o !== 'object') return null;
-      if (Array.isArray(o.prompt)) {
-        const got = pickBlocks(o.prompt);
-        if (got) return got;
+      for (const k of ARRAY_KEYS) {
+        if (Array.isArray(o[k])) {
+          const got = pickBlocks(o[k]);
+          if (got) return got;
+        }
       }
       for (const k of Object.keys(o)) {
         const v = o[k];
@@ -667,7 +670,7 @@ function simplifyPrompt(raw) {
     };
     text = walk(j, 0);
   } catch { /* 非 JSON，按原文处理 */ }
-  if (!text) text = s;   // 找不到 prompt 块就退回原文
+  if (!text) text = s;   // 找不到内容块就退回原文
   // 压成单行并截断，避免破坏日志一行的结构
   const one = text.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
   return one.length > 300 ? one.slice(0, 299) + '…' : one;
