@@ -266,16 +266,12 @@ $gateListen = Get-NetTCPConnection -LocalPort $gatePort -State Listen -ErrorActi
 $needStartGate = $true
 if ($gateListen) {
     $gp = ($gateListen | Select-Object -First 1).OwningProcess
-    Write-Host ("  已在运行 (PID {0})，尝试收编" -f $gp) -ForegroundColor Green
-    if (Add-ToJob $job $gp "gate") {
-        $needStartGate = $false
-        LogOk ('gate 复用已有进程 PID=' + $gp)
-    } else {
-        Write-Host '  无法收编（已在其它作业中），杀掉重起 …' -ForegroundColor Yellow
-        LogWarn ('gate PID=' + $gp + ' 收编失败，杀掉重起')
-        Stop-Process -Id $gp -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 2
-    }
+    # 已存在的 gate：只用，不接管。
+    # 收编对已在其他作业中的进程行为不确定，且成功后意味着关本窗口会把它一起终止，
+    # 重开窗口就会打断正在工作的服务。清理交给守护进程。
+    $needStartGate = $false
+    Write-Host ("  已在运行 (PID {0})，直接使用；不接管，关窗口时由守护进程清理" -f $gp) -ForegroundColor Green
+    LogOk ('gate 复用已有进程 PID=' + $gp + '，未接管（关窗口由守护进程清理）')
 }
 if ($needStartGate) {
     Write-Host '  拉起 gate.js …' -NoNewline
@@ -316,20 +312,11 @@ Title '3/4 隧道'
 $cfExisting = Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue
 $needStartCf = $true
 if ($cfExisting) {
-    Write-Host ("  已在运行 (PID {0})，尝试收编" -f ($cfExisting.ProcessId -join ',')) -ForegroundColor Green
-    $allAdopted = $true
-    foreach ($cp in $cfExisting) {
-        if (-not (Add-ToJob $job $cp.ProcessId "cloudflared")) { $allAdopted = $false }
-    }
-    if ($allAdopted) {
-        $needStartCf = $false
-        LogOk ('cloudflared 复用已有进程 PID=' + ($cfExisting.ProcessId -join ','))
-    } else {
-        Write-Host '  无法收编（已在其它作业中），杀掉重起 …' -ForegroundColor Yellow
-        LogWarn 'cloudflared 收编失败，杀掉重起'
-        foreach ($cp in $cfExisting) { Stop-Process -Id $cp.ProcessId -Force -ErrorAction SilentlyContinue }
-        Start-Sleep -Seconds 2
-    }
+    # 同 gate：只用不接管。两个实例连同一隧道 ID 会互相踢下线，
+    # 所以绝不能在已有实例运行时再拉一个。
+    $needStartCf = $false
+    Write-Host ("  已在运行 (PID {0})，直接使用；不接管，关窗口时由守护进程清理" -f ($cfExisting.ProcessId -join ',')) -ForegroundColor Green
+    LogOk ('cloudflared 复用已有进程 PID=' + ($cfExisting.ProcessId -join ',') + '，未接管')
 }
 if ($needStartCf) {
     Write-Host '  拉起 cloudflared …' -NoNewline
