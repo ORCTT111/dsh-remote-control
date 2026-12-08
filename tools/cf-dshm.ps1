@@ -153,6 +153,22 @@ LogInfo ('日志: 启动器=' + $logFile)
 LogInfo ('日志: 访问=' + (Join-Path $root 'gate\gate-access.log'))
 LogInfo ('日志: 审计=' + (Join-Path $root 'gate\gate-audit.log'))
 
+# ── 接管上一轮可能残留的守护进程 ────────────────────────────────
+# 场景：关闭本窗口后立刻重开。上一轮的 guard 还在「等待父进程 → 等 3 秒」的窗口里，
+# 它醒来时会把本实例刚拉起的 gate/cloudflared 当成残余杀掉，导致重开后服务立刻死掉。
+# 所以在做任何进程操作之前，先终止上一轮遗留的 guard，把清理职责收归本轮。
+$staleGuards = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -match 'cf-dshm-guard\.ps1' })
+if ($staleGuards.Count -gt 0) {
+    foreach ($sg in $staleGuards) {
+        try {
+            Stop-Process -Id $sg.ProcessId -Force -ErrorAction Stop
+            LogInfo ('终止上一轮残留的守护进程 PID=' + $sg.ProcessId + '，清理职责由本轮接管')
+        } catch { }
+    }
+    Write-Host ("  已接管上一轮守护进程 {0} 个" -f $staleGuards.Count) -ForegroundColor DarkGray
+}
+
 $job = [JobKiller]::Create()
 $ownDshPid = 0
 
@@ -362,7 +378,8 @@ if ($Mode -eq 'tunnel') {
 $code = '000'
 for ($try = 1; $try -le 4; $try++) {
     $code = & curl.exe -s -o NUL -w '%{http_code}' --max-time 30 -A 'DshShell/1.9' "https://$Domain/api" 2>$null
-    if ($code -ne '000') { break }
+    # 530 / 502 是隧道刚建立时的过渡态，继续预热而不是判失败
+    if ($code -ne '000' -and $code -ne '530' -and $code -ne '502') { break }
     Write-Host ("  预热中（第 {0} 次）…" -f $try) -ForegroundColor DarkGray
     Start-Sleep -Seconds 3
 }

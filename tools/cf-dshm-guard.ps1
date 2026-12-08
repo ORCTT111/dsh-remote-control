@@ -53,6 +53,16 @@ GuardLog ('父进程已退出（等待 ' + $waited + ' 秒），' + $GraceSecond
 # ── 2. 给 Job Object 留出清理时间 ─────────────────────────────
 Start-Sleep -Seconds $GraceSeconds
 
+# ── 杀之前确认职责是否已被移交 ────────────────────────────────
+# 如果已经有更新的启动器实例在运行（不是我的父进程），说明有人重开了窗口，
+# 它自己的 guard 会负责清理；此时若我继续动手，会把新实例刚拉起的进程杀掉。
+$newer = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -match 'cf-dshm\.ps1' -and $_.ProcessId -ne $ParentPid })
+if ($newer.Count -gt 0) {
+    GuardLog ('检测到 ' + $newer.Count + ' 个更新的启动器实例（PID ' + (($newer | ForEach-Object { $_.ProcessId }) -join ',') + '），放弃清理：职责已移交')
+    exit 0
+}
+
 # ── 3. 清点残余并终止 ─────────────────────────────────────────
 $killed = New-Object System.Collections.ArrayList
 
