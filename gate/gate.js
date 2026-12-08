@@ -633,27 +633,44 @@ function simplifyPrompt(raw) {
   if (!raw) return null;
   const s = String(raw).trim();
   if (!s) return null;
-  let text = s;
+  let text = null;
   try {
     const j = JSON.parse(s);
-    const keys = ['prompt', 'message', 'text', 'content', 'input', 'query'];
-    const find = (o, depth) => {
-      if (depth > 3 || !o || typeof o !== 'object') return null;
-      for (const k of keys) {
-        if (typeof o[k] === 'string' && o[k].trim()) return o[k];
+    // ACP 的 PromptRequest.prompt 是 ContentBlock[]：正文在 type=text 的块里
+    const pickBlocks = (arr) => {
+      if (!Array.isArray(arr)) return null;
+      const out = [];
+      for (const b of arr) {
+        if (typeof b === 'string') { out.push(b); continue; }
+        if (!b || typeof b !== 'object') continue;
+        if (b.type === 'text' && typeof b.text === 'string') { out.push(b.text); continue; }
+        if (b.type === 'resource_link') { out.push('[引用:' + (b.name || b.uri || '文件') + ']'); continue; }
+        if (typeof b.text === 'string') { out.push(b.text); continue; }
+      }
+      return out.length ? out.join(' ') : null;
+    };
+    // 在任意深度上找 prompt 数组（实际位置：payload.args.request.prompt）
+    const walk = (o, d) => {
+      if (d > 8 || !o || typeof o !== 'object') return null;
+      if (Array.isArray(o.prompt)) {
+        const got = pickBlocks(o.prompt);
+        if (got) return got;
       }
       for (const k of Object.keys(o)) {
-        const r = find(o[k], depth + 1);
-        if (r) return r;
+        const v = o[k];
+        if (v && typeof v === 'object') {
+          const got = walk(v, d + 1);
+          if (got) return got;
+        }
       }
       return null;
     };
-    const got = find(j, 0);
-    if (got) text = got;
+    text = walk(j, 0);
   } catch { /* 非 JSON，按原文处理 */ }
+  if (!text) text = s;   // 找不到 prompt 块就退回原文
   // 压成单行并截断，避免破坏日志一行的结构
   const one = text.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
-  return one.length > 200 ? one.slice(0, 199) + '…' : one;
+  return one.length > 300 ? one.slice(0, 299) + '…' : one;
 }
 function maybeCapturePrompt(req) {
   try {
