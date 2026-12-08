@@ -423,6 +423,33 @@ if (-not $NoBrowser) {
 Write-Host ''
 Write-Host '──────────────────────────────────────────────' -ForegroundColor DarkGray
 LogInfo ('就绪 —— ' + $(if ($Mode -eq 'tunnel') { '无域名模式，公网地址由隧道决定' } else { '手机地址 https://' + $Domain + '/' }) + ' ；关窗口会清场')
+# ── 守护进程：主窗口关闭后接管清理 ──────────────────────────────
+# 仅靠 Job Object 不足以保证清场：收编失败的进程不在作业内，
+# 而在收编之后才派生的子进程也可能逃逸。因此另起一个独立的隐藏进程
+# （不进同一个作业），等主脚本消失后清点并强制终止残余。
+$guardJs = Join-Path $PSScriptRoot 'cf-dshm-guard.ps1'
+if (Test-Path $guardJs) {
+    try {
+        Start-Process -FilePath 'powershell.exe' `
+            -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+                '-File', ('"' + $guardJs + '"'),
+                '-ParentPid', $PID,
+                '-GatePort', "$gatePort",
+                '-TunnelName', 'dsh',
+                '-OwnDshPid', "$ownDshPid",
+                '-LogFile', ('"' + $logFile + '"')
+            ) -WindowStyle Hidden | Out-Null
+        Write-Host '  守护进程: 已启动（窗口关闭后 3 秒接管清理）' -ForegroundColor DarkGray
+        LogInfo ('守护进程已启动，监视主进程 PID=' + $PID)
+    } catch {
+        Write-Host ('  守护进程: 启动失败 —— ' + $_.Exception.Message) -ForegroundColor Yellow
+        LogWarn ('守护进程启动失败: ' + $_.Exception.Message)
+    }
+} else {
+    Write-Host '  守护进程: 未找到 cf-dshm-guard.ps1，仅依赖 Job Object' -ForegroundColor Yellow
+    LogWarn '未找到 cf-dshm-guard.ps1，清场仅依赖 Job Object'
+}
 Write-Host '  关闭本窗口 → 清理本脚本拉起的一切' -ForegroundColor Cyan
 if ($ownDshPid) { Write-Host ('    · dsh web (PID ' + $ownDshPid + ') 会被一起停掉') -ForegroundColor DarkGray }
 else { Write-Host '    · dsh 是复用别人的，不会被动' -ForegroundColor DarkGray }
