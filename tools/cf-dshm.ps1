@@ -458,8 +458,11 @@ function Read-NewLines {
 function Test-WorthShowing {
     param([string]$Line)
     if ($Line -match '/__gate/') { return $true }              # 认证入口一律显示
-    if ($Line -match ' GET / -> ') { return $true }            # 有人打开首页
-    if ($Line -match ' -> (4\d\d|5\d\d) ') { return $true }    # 任何被拒/出错
+    if ($Line -match ' GET / -> ') { return $true }             # 有人打开首页
+    if ($Line -match ' -> (4\d\d|5\d\d) ') { return $true }     # 任何被拒/出错
+    # 写操作一律显示：发消息、建会话、改设置都属于「用户发出的指令」，
+    # 哪怕返回 200 也不折叠，否则看不到自己做了什么
+    if ($Line -match ' (POST|PUT|PATCH|DELETE) ') { return $true }
     return $false
 }
 
@@ -485,11 +488,14 @@ function Get-PathCN([string]$p) {
         '^/__gate/register$' { return '首次设备登记' }
         '^/__gate/bind$'     { return '设备绑定链接' }
         '^/__gate/logout$'   { return '清除本机凭证' }
-        '^/api/'             { return '调用接口' }
-        '^/dsh-'             { return '前端数据请求' }
-        '^/(static|assets|theme|themes|plugins|favicon)' { return '静态资源' }
+        # 其余一律显示原始路径：概括成「调用接口」会丢失「用户到底做了什么」
         default              { return $base }
     }
+}
+# 路径过长时截断，保留可辨识的前段
+function Get-ShortPath([string]$p) {
+    if ($p.Length -le 30) { return $p }
+    return $p.Substring(0, 29) + '…'
 }
 function Get-ClientCN([string]$ua) {
     if (-not $ua) { return '未知客户端' }
@@ -546,10 +552,10 @@ function Format-AccessLine([string]$line) {
     $ms    = $m.Groups[6].Value
     $acl   = ($m.Groups[7].Value -split ' \| ')[0]
     $ua    = [regex]::Match($line, 'ua="([^"]*)"').Groups[1].Value
-    $act   = Get-PathCN $path
-    $verb  = if ($meth -eq 'GET') { '' } else { "[$meth]" }
-    return ('{0}  {1} · {2}{3} · 来自 {4} · {5} · {6} · {7}ms' -f
-        $t, (Get-VerdictCN $code), $act, $verb, (Get-IPCN $ip), (Get-IdentityCN $acl), (Get-ClientCN $ua), $ms)
+    $act   = Get-ShortPath (Get-PathCN $path)
+    # 版面：时间 · 是否放行 · 指令（方法 + 路径）· 来源与身份
+    return ('{0}  {1,-6} {2,-5} {3,-30} {4} · {5} · {6} · {7}ms' -f
+        $t, (Get-VerdictCN $code), $meth, $act, (Get-IPCN $ip), (Get-IdentityCN $acl), (Get-ClientCN $ua), $ms)
 }
 function Format-AuditLine([string]$line) {
     $m = [regex]::Match($line, '^(\S+) AUTH channel=(\S+) result=(\S+) ip=(\S+)')
