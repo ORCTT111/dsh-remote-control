@@ -413,6 +413,32 @@ function addDevice(label, ua) {
 }
 
 // 为某台设备签发一次性绑定令牌（token 与设备 id 分离，URL 里只出现 token）
+// ── 限速的并发保护 ────────────────────────────────────────────
+// 异步校验会让出事件循环，导致 check(count) → await → count++ 之间出现窗口：
+// 并发请求都读到同一个未满的计数、全都通过检查、全都跑完 scrypt 才一起递增，
+// 限速因此失效（实测同 IP 20 并发 → 20 个 401、零个 429）。
+//
+// 两个手段：
+//   1. 预占：在让出事件循环之前先把本次尝试计入，成功时再回滚；
+//   2. 同源串行锁：同一来源同时只允许一个校验在飞行，其余立即 429。
+const verifyInFlight = new Set();
+
+function reserveAttempt(ip) {
+  const f = failures.get(ip) || { count: 0, since: Date.now() };
+  f.count++;
+  failures.set(ip, f);
+  noteFail();
+  return f;
+}
+function releaseAttempt(ip) {
+  const f = failures.get(ip);
+  if (f) {
+    f.count = Math.max(0, f.count - 1);
+    if (f.count <= 0) failures.delete(ip); else failures.set(ip, f);
+  }
+  if (globalFail.count > 0) globalFail.count--;
+}
+
 function issueBindToken(deviceId) {
   const list = loadDevices();
   const hit = list.find((x) => x.id === deviceId);
@@ -842,9 +868,17 @@ const server = http.createServer(async (req, res) => {
     const f = failures.get(ip) || { count: 0, since: Date.now() };
     if (f.count >= FAIL_LIMIT) { sendPage(res, 429, { mode: 'register', message: '尝试过多，请 10 分钟后再试' }); return; }
     if (!readCred()) { sendPage(res, 503, { mode: 'register', message: '本机尚未设置密码' }); return; }
-    if (!(await verifyPassword(pwd))) {
-      f.count++; failures.set(ip, f); noteFail();
-      auditEvent('register', false, ip, req, 'fail=' + f.count + '/' + FAIL_LIMIT + (pwd ? '' : ' empty=1'));
+    if (verifyInFlight.has(ip)) {
+      auditEvent('register', false, ip, req, 'reason=IN-FLIGHT');
+      sendPage(res, 429, { mode: 'register', message: '请求过于频繁，请稍后再试' });
+      return;
+    }
+    verifyInFlight.add(ip);
+    let regOk = false;
+    try { regOk = await verifyPassword(pwd); } finally { verifyInFlight.delete(ip); }
+    if (!regOk) {
+      const rf = reserveAttempt(ip);
+      auditEvent('register', false, ip, req, 'fail=' + rf.count + '/' + FAIL_LIMIT + (pwd ? '' : ' empty=1'));
       sendPage(res, 401, { mode: 'register', message: '密码错误' });
       return;
     }
@@ -866,9 +900,17 @@ const server = http.createServer(async (req, res) => {
     const f = failures.get(ip) || { count: 0, since: Date.now() };
     if (f.count >= FAIL_LIMIT) { sendPage(res, 429, { mode: 'local', message: '尝试过多', dev: devices }); return; }
     if (!readCred()) { sendPage(res, 503, { mode: 'local', message: '尚未设置密码', dev: devices }); return; }
-    if (!(await verifyPassword(pwd))) {
-      f.count++; failures.set(ip, f); noteFail();
-      auditEvent('local', false, ip, req, 'fail=' + f.count + '/' + FAIL_LIMIT + (pwd ? '' : ' empty=1'));
+    if (verifyInFlight.has(ip)) {
+      auditEvent('local', false, ip, req, 'reason=IN-FLIGHT');
+      sendPage(res, 429, { mode: 'local', message: '请求过于频繁，请稍后再试', dev: devices });
+      return;
+    }
+    verifyInFlight.add(ip);
+    let locOk = false;
+    try { locOk = await verifyPassword(pwd); } finally { verifyInFlight.delete(ip); }
+    if (!locOk) {
+      const lf = reserveAttempt(ip);
+      auditEvent('local', false, ip, req, 'fail=' + lf.count + '/' + FAIL_LIMIT + (pwd ? '' : ' empty=1'));
       sendPage(res, 401, { mode: 'local', message: '密码错误', dev: devices });
       return;
     }
@@ -920,8 +962,15 @@ const server = http.createServer(async (req, res) => {
       auditEvent('temp', false, ip, req, 'reason=no-temp-passwords');
       return sendPage(res, 503, { mode: 'blocked', message: '本机尚未设置三个临时密码' });
     }
-    if (!(await verifyTempTriple(inputs))) {
-      f2.count++; failures.set(ip, f2); noteFail();
+    if (verifyInFlight.has(ip)) {
+      auditEvent('temp', false, ip, req, 'reason=IN-FLIGHT');
+      return sendPage(res, 429, { mode: 'blocked', message: '请求过于频繁，请稍后再试' });
+    }
+    verifyInFlight.add(ip);
+    let tempOk = false;
+    try { tempOk = await verifyTempTriple(inputs); } finally { verifyInFlight.delete(ip); }
+    if (!tempOk) {
+      reserveAttempt(ip);
       const blanks = inputs.filter((x) => !x).length;
       // 原文单独记入 gate-temp-attempts.log（加密），不含任何判定结果
       logTempAttempt(ip, req, inputs, f2.count);
