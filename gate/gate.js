@@ -515,7 +515,15 @@ function parseCookies(header) {
   for (const part of header.split(';')) {
     const i = part.indexOf('=');
     if (i < 0) continue;
-    out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    const name = part.slice(0, i).trim();
+    const raw = part.slice(i + 1).trim();
+    // decodeURIComponent 遇到畸形转义（如 %zz、%E0%A4%A）会抛 URIError。
+    // 这里在 async handler 里被调用，异常会变成 unhandledRejection 直接终止进程 ——
+    // 一条 `Cookie: a=%zz` 就能让服务永久下线，且不需要任何凭证。
+    // 解码失败时按原值使用：认不出来就是认不出来，交给后续的 === 比对去拒绝。
+    let value = raw;
+    try { value = decodeURIComponent(raw); } catch { value = raw; }
+    out[name] = value;
   }
   return out;
 }
