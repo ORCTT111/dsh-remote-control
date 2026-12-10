@@ -944,9 +944,21 @@ const server = http.createServer(async (req, res) => {
   // 只删请求者自己身上的 cookie，不动白名单里的设备记录。
   // 用于清掉历史遗留的共享/错误凭证（比如电脑上被"补种"过手机的设备 id）。
   if (url === '/__gate/logout') {
+    // 必须持有有效凭证才执行：否则任意页面都能用 <img src="…/__gate/logout">
+    // 把访问者的凭证清掉（CSRF 登出），而且无凭证时本来也没什么可清的。
+    const allowed = (dev && (touchDevice(dev), true))
+      || touchSession(jars[C_SESS] || '')
+      || checkTempToken(jars[C_TEMP] || '');
+    if (!allowed) {
+      // 未授权时给出与其它拒绝路径一致的中性页面，不暴露任何实现细节
+      return sendPage(res, 403, staleTemp
+        ? { mode: 'blocked', message: '临时通行已到期，请重新输入三个临时密码' }
+        : { mode: 'blocked' }, clearTempCookie);
+    }
     const expire = (n) => `${n}=; Path=/; Max-Age=0; HttpOnly; Secure`;
     const names = [C_PAGE, C_SESS, C_DEVICE, C_TEMP];
     for (const k of Object.keys(jars)) if (k.startsWith('dsh-auth-')) names.push(k);
+    // 票名只写本机日志，不呈现给请求方
     console.log('[gate] 清除凭证 from ' + ip + '：' + names.join(',') + ' | ua=' + String(req.headers['user-agent'] || '').slice(0, 55));
     res.writeHead(200, {
       'content-type': 'text/html; charset=utf-8',
@@ -956,9 +968,8 @@ const server = http.createServer(async (req, res) => {
     return res.end('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
       '<meta name="viewport" content="width=device-width,initial-scale=1"><title>已退出</title></head>' +
       '<body style="font:15px/1.7 system-ui,-apple-system,\'Segoe UI\',sans-serif;padding:44px 24px;text-align:center;color:#1d1d1f;background:#f5f5f7">' +
-      '<h1 style="font-size:18px;margin:0 0 10px">本浏览器的 gate 凭证已清除</h1>' +
-      '<p style="color:#86868b;margin:0 0 6px">共清除 ' + names.length + ' 张票：' + names.join('、').replace(/dsh-auth-[A-Za-z0-9_-]+/g, 'dsh-auth-*') + '</p>' +
-      '<p style="color:#86868b;margin:0">设备白名单未变动。刷新首页即可重新验证。</p>' +
+      '<h1 style="font-size:18px;margin:0 0 10px">已退出</h1>' +
+      '<p style="color:#86868b;margin:0">本浏览器保存的访问凭证已失效，可以关闭此页面。</p>' +
       '</body></html>');
   }
 
