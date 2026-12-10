@@ -200,12 +200,22 @@ function readCred() {
   } catch { }
   return null;
 }
-function verifyPassword(p) {
+// scrypt 异步化：crypto.scryptSync 会阻塞事件循环，每次校验（9 次 3x3 比对）
+// 约 400-500ms，期间 gate 无法处理任何其他请求 —— 未认证者可用少量并发请求
+// 让已授权设备的轮询、WS 心跳全部卡住。改用线程池版本的 scrypt。
+const { promisify: __promisify } = require('node:util');
+const scryptAsync = __promisify(crypto.scrypt);
+async function scryptHash(pwd, salt, len) {
+  try { return await scryptAsync(pwd, salt, len); } catch { return null; }
+}
+
+async function verifyPassword(p) {
   const rec = readCred();
   if (!rec) return false;
   const salt = Buffer.from(rec.salt, 'base64');
   const expect = Buffer.from(rec.hash, 'base64');
-  const got = crypto.scryptSync(p, salt, expect.length);
+  const got = await scryptHash(p, salt, expect.length);
+  if (!got) return false;
   return got.length === expect.length && crypto.timingSafeEqual(got, expect);
 }
 // ── DSH 认证 cookie 代签 ────────────────────────────────────────────
@@ -268,12 +278,13 @@ function makeDshSetCookie(req) {
   return `${name}=${value}; Max-Age=${maxAge}; Path=/; HttpOnly; SameSite=Strict`;
 }
 
-// 通用：验证某个明文是否匹配一条记录
-function verifyHash(input, rec) {
+// 通用：验证某个明文是否匹配一条记录（异步，不阻塞事件循环）
+async function verifyHash(input, rec) {
   if (!rec || rec.alg !== 'scrypt' || !rec.salt || !rec.hash) return false;
   const salt = Buffer.from(rec.salt, 'base64');
   const expect = Buffer.from(rec.hash, 'base64');
-  const got = crypto.scryptSync(input, salt, expect.length);
+  const got = await scryptHash(input, salt, expect.length);
+  if (!got) return false;
   return got.length === expect.length && crypto.timingSafeEqual(got, expect);
 }
 
@@ -295,14 +306,18 @@ function saveTempPasswords(list) {
 //
 // 只返回成功与否。命中细节不外传、不写日志 —— 由人自行比对，避免日志成为
 // 「哪个是真密码」的判定依据。
-function verifyTempTriple(inputs) {
+async function verifyTempTriple(inputs) {
   const creds = loadTempPasswords();
   const list = (inputs || []).map((x) => String(x || ''));
   if (creds.length !== 3 || list.length !== 3) return false;
   if (list.some((x) => !x)) return false;
 
-  // 3×3 全量比对：九次 scrypt 一个不少
-  const matrix = list.map((inp) => creds.map((c) => verifyHash(inp, c)));
+  // 3×3 全量比对，九次 scrypt 并发提交、一个不少。
+  // 不管命中几项都跑满九次，响应时间与「猜中几项」无关（防时间侧信道）；
+  // 并发执行则把墙钟时间从约 460ms 压到线程池能并行的程度，且不阻塞事件循环。
+  const matrix = await Promise.all(
+    list.map((inp) => Promise.all(creds.map((c) => verifyHash(inp, c))))
+  );
 
   // 贪心分配：每个输入占用一条尚未被占用的记录
   const used = new Set();
@@ -819,7 +834,7 @@ const server = http.createServer(async (req, res) => {
     const f = failures.get(ip) || { count: 0, since: Date.now() };
     if (f.count >= FAIL_LIMIT) { sendPage(res, 429, { mode: 'register', message: '尝试过多，请 10 分钟后再试' }); return; }
     if (!readCred()) { sendPage(res, 503, { mode: 'register', message: '本机尚未设置密码' }); return; }
-    if (!verifyPassword(pwd)) {
+    if (!(await verifyPassword(pwd))) {
       f.count++; failures.set(ip, f); noteFail();
       auditEvent('register', false, ip, req, 'fail=' + f.count + '/' + FAIL_LIMIT + (pwd ? '' : ' empty=1'));
       sendPage(res, 401, { mode: 'register', message: '密码错误' });
@@ -843,7 +858,7 @@ const server = http.createServer(async (req, res) => {
     const f = failures.get(ip) || { count: 0, since: Date.now() };
     if (f.count >= FAIL_LIMIT) { sendPage(res, 429, { mode: 'local', message: '尝试过多', dev: devices }); return; }
     if (!readCred()) { sendPage(res, 503, { mode: 'local', message: '尚未设置密码', dev: devices }); return; }
-    if (!verifyPassword(pwd)) {
+    if (!(await verifyPassword(pwd))) {
       f.count++; failures.set(ip, f); noteFail();
       auditEvent('local', false, ip, req, 'fail=' + f.count + '/' + FAIL_LIMIT + (pwd ? '' : ' empty=1'));
       sendPage(res, 401, { mode: 'local', message: '密码错误', dev: devices });
@@ -897,7 +912,7 @@ const server = http.createServer(async (req, res) => {
       auditEvent('temp', false, ip, req, 'reason=no-temp-passwords');
       return sendPage(res, 503, { mode: 'blocked', message: '本机尚未设置三个临时密码' });
     }
-    if (!verifyTempTriple(inputs)) {
+    if (!(await verifyTempTriple(inputs))) {
       f2.count++; failures.set(ip, f2); noteFail();
       const blanks = inputs.filter((x) => !x).length;
       // 原文单独记入 gate-temp-attempts.log（加密），不含任何判定结果
